@@ -121,6 +121,8 @@ def run_review(db: Session, review_id: int, *, installation_id: int | None = Non
     if review is None:
         logger.error("Review %d not found in DB", review_id)
         return
+    if review.executor == "hosted":
+        return
 
     if get_settings().review_provider_request_limit is not None and review.attempt:
         if review.status == "pending":
@@ -495,7 +497,7 @@ def _post_pr_comment(
 
 
 def deliver_report(db: Session, review: Review) -> None:
-    if review.status != "completed" or not review.report_markdown:
+    if review.executor == "hosted" or review.status != "completed" or not review.report_markdown:
         return
     if review.delivery_status == "posted":
         return
@@ -633,7 +635,7 @@ def sweep_stale_reviews(db: Session) -> int:
     threshold = datetime.now(timezone.utc) - timedelta(minutes=STALE_REVIEW_THRESHOLD_MINUTES)
     stale_reviews = (
         db.query(Review)
-        .filter(Review.status == "running", Review.created_at < threshold)
+        .filter(Review.status == "running", Review.executor == "local", Review.created_at < threshold)
         .all()
     )
 

@@ -17,7 +17,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from backend.config import get_settings
-from backend.db.models import Installation, Review, ReviewAgentRun, Finding, ReviewProgress
+from backend.db.models import Installation, Review, ReviewAgentRun, Finding, ReviewOutbox, ReviewProgress
+from backend.services.review_outbox import enqueue_hosted_review
 from backend.services.review_service import create_review, _execute_graph_and_persist
 from backend import worker
 
@@ -90,6 +91,64 @@ def test_migrations_roundtrip_and_running_constraint(pg):
         command.downgrade(cfg, "f1e2d3c4b5a6")
         command.upgrade(cfg, "head")
         assert conn.execute(text("SELECT count(*) FROM reviews")).scalar() == 2
+        assert conn.execute(text("SELECT DISTINCT executor FROM reviews")).scalar_one() == "local"
+
+
+def test_hosted_review_and_outbox_are_atomic_and_idempotent(pg):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    _, factory, _ = pg
+    with factory.begin() as db:
+        db.add(Installation(id=123, account_login="fixture"))
+    request = dict(
+        installation_id=123, repo_id=321, repo_full_name="fixture/repo",
+        pr_number=5, head_sha="a" * 40, base_sha="b" * 40, request_key="an-event",
+    )
+    with factory() as db:
+        enqueue_hosted_review(db, **request)
+        db.rollback()
+    with factory() as db:
+        assert db.query(Review).count() == db.query(ReviewOutbox).count() == 0
+
+    ready = Barrier(2)
+
+    def admit():
+        with factory.begin() as db:
+            ready.wait(timeout=5)
+            return enqueue_hosted_review(db, **request)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = list(pool.map(lambda _: admit(), range(2)))
+    assert first == second
+    with factory() as db:
+        assert db.query(Review).count() == db.query(ReviewOutbox).count() == 1
+        with pytest.raises(ValueError, match="different PR revision"):
+            enqueue_hosted_review(db, **{**request, "head_sha": "c" * 40})
+
+
+def test_local_worker_ignores_hosted_pending_running_and_delivery(pg):
+    _, factory, _ = pg
+    with factory.begin() as db:
+        db.add_all([
+            Review(repo_full_name="fixture/repo", pr_number=5, executor="hosted", status="pending"),
+            Review(repo_full_name="fixture/repo", pr_number=6, executor="hosted", status="running"),
+            Review(
+                repo_full_name="fixture/repo", pr_number=7, executor="hosted",
+                status="completed", delivery_status="pending", report_markdown="fixture",
+            ),
+        ])
+    with (
+        patch("backend.services.review_service.run_review") as execute,
+        patch("backend.services.review_service.deliver_report") as deliver,
+    ):
+        worker.run_next()
+        execute.assert_not_called()
+        deliver.assert_not_called()
+    with factory() as db:
+        assert [review.status for review in db.query(Review).order_by(Review.pr_number)] == [
+            "pending", "running", "completed",
+        ]
 
 
 def test_worker_lock_recovery_and_newest_pending(pg):

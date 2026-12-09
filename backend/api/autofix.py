@@ -67,6 +67,8 @@ def _get_authorized_review(
         )
 
     require_repo(current_user, review.installation_id, review.repo_full_name, write=True)
+    if review.executor == "hosted":
+        raise HTTPException(503, "Auto-fix is unavailable for hosted reviews.")
     return review
 
 

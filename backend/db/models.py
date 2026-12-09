@@ -10,15 +10,19 @@ installations FK for multi-tenant scoping.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import uuid
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
     Integer,
+    Index,
     String,
     Text,
     UniqueConstraint,
+    Uuid,
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -42,10 +46,16 @@ class Review(Base):
     """A single review run triggered for a GitHub pull request."""
 
     __tablename__ = "reviews"
+    __table_args__ = (
+        UniqueConstraint("installation_id", "repo_id", "request_key", name="uq_hosted_review_request"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     repo_full_name: Mapped[str] = mapped_column(String(255), index=True)
     pr_number: Mapped[int] = mapped_column(Integer, index=True)
+    executor: Mapped[str] = mapped_column(String(16), default="local", server_default="local")
+    repo_id: Mapped[int | None] = mapped_column(BigInteger)
+    request_key: Mapped[str | None] = mapped_column(String(128))
     commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     base_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     base_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -120,6 +130,17 @@ class ReviewProgress(Base):
     agent: Mapped[str | None] = mapped_column(String(32), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+
+class ReviewOutbox(Base):
+    """Durable wake-up event created in the same transaction as a hosted review."""
+
+    __tablename__ = "review_outbox"
+    __table_args__ = (Index("ix_review_outbox_review_id", "review_id", unique=True),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    review_id: Mapped[int] = mapped_column(ForeignKey("reviews.id", ondelete="CASCADE"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Finding(Base):

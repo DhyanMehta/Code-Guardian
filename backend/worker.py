@@ -28,7 +28,7 @@ def heartbeat(stop, review_id=None):
                 now = datetime.now(timezone.utc)
                 db.merge(WorkerHeartbeat(id=1, updated_at=now))
                 if review_id:
-                    db.query(Review).filter_by(id=review_id, status="running").update({"heartbeat_at": now})
+                    db.query(Review).filter_by(id=review_id, status="running", executor="local").update({"heartbeat_at": now})
                 db.commit()
         except Exception:
             logger.exception("Worker heartbeat failed.")
@@ -70,13 +70,15 @@ def run_next(did_review=None):
                 db.merge(WorkerHeartbeat(id=1, updated_at=datetime.now(timezone.utc)))
                 db.commit()
                 # Lock ownership proves no earlier review process is still executing.
-                for old in db.query(Review).filter_by(status="running").all():
+                for old in db.query(Review).filter_by(status="running", executor="local").all():
                     old.status = "pending" if old.attempt < get_settings().max_review_attempts else "failed"
                     old.summary = "Previous worker stopped before completing the review."
                     if old.status == "failed":
                         old.completed_at = datetime.now(timezone.utc)
                 db.commit()
-                pending = db.query(Review).filter_by(status="pending", requested_by=None).order_by(Review.id.desc()).all()
+                pending = db.query(Review).filter_by(
+                    status="pending", requested_by=None, executor="local",
+                ).order_by(Review.id.desc()).all()
                 latest = set()
                 for queued in pending:
                     key = (queued.installation_id, queued.repo_full_name, queued.pr_number)
@@ -90,6 +92,7 @@ def run_next(did_review=None):
                     db.query(Review)
                     .filter(
                         Review.status == "completed",
+                        Review.executor == "local",
                         Review.report_markdown.is_not(None),
                         Review.delivery_attempts < 3,
                         or_(
@@ -104,7 +107,7 @@ def run_next(did_review=None):
                 if due_delivery:
                     deliver_report(db, due_delivery)
                     return
-                review = db.query(Review).filter_by(status="pending").order_by(Review.id).first()
+                review = db.query(Review).filter_by(status="pending", executor="local").order_by(Review.id).first()
                 if review:
                     if did_review is not None:
                         did_review.set()

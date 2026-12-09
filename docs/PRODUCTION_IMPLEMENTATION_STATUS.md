@@ -2,6 +2,8 @@
 
 ## Phase 2 — Secure and durable review execution (partial)
 
+Local scanner contract commit `c368e250d197e7942f14542b174d51ab2ee57d42`.
+
 - `backend/tools/sandbox_evidence.py` implements the trusted-side Bandit
   contract for T1. It bounds and hashes the Python snapshot, validates scanner
   exit codes and JSON against submitted paths and line ranges, and retains safe
@@ -17,10 +19,25 @@
   prebuilt scanner bundle before accepting repository source. The local Bandit
   checks establish evidence parsing. They do not exercise the Vercel firewall,
   process limits or microVM lifecycle.
-- Durable dispatch and executor ownership for T8 remain unimplemented. No
-  hosted intake, subscriber, schema change or GitHub delivery was enabled.
-  Subsequent phases still require the Phase 2 execution boundary. Hosted cost
-  was $0.
+- For T8, `backend/db/models.py` and additive migration `c3f8e422a913`
+  introduce hosted executor ownership, immutable repository IDs at admission,
+  scoped request keys and review outbox events. Existing rows default to local.
+  `backend/services/review_outbox.py` inserts the review and its outbox event in
+  the caller's transaction. Concurrent duplicate admissions return the original
+  IDs, and the same request key cannot identify a different revision.
+- `backend/worker.py`, `backend/services/review_service.py` and
+  `backend/api/autofix.py` keep hosted rows out of legacy recovery, execution,
+  delivery and auto-fix paths. Apply the migration before running this revision's
+  local worker. The previous worker must be retired before sharing a database
+  with hosted execution.
+- No hosted intake, subscriber or GitHub delivery was enabled. Queue publishing,
+  execution fencing and reconciliation remain open. Subsequent phases still
+  require the Phase 2 execution boundary. Hosted cost was $0.
+- The full backend run passed 619 tests with four collection warnings on
+  disposable UTF-8 PostgreSQL 18 with real scanners enabled. This includes
+  concurrent duplicate admission, rollback, worker ownership and migration
+  round-trip coverage. Alembic reported the single head `c3f8e422a913`.
+  The clean Linux HTTP smoke test also passed with that revision.
 
 ## Phase 1 — Production foundation
 
