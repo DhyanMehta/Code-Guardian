@@ -56,6 +56,7 @@ def run_migrations_online() -> None:
     """Run migrations in 'online' mode (connect via an Engine)."""
     supplied = config.attributes.get("connection")
     if supplied is not None:
+        require_session_connection(supplied.engine.url)
         context.configure(connection=supplied, target_metadata=target_metadata, compare_type=True)
         with context.begin_transaction():
             context.run_migrations()
@@ -63,14 +64,17 @@ def run_migrations_online() -> None:
     url = make_url(_get_url())
     require_session_connection(url)
     connectable = create_engine(url, poolclass=pool.NullPool)
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection,
-            target_metadata=target_metadata,
-            compare_type=True,
-        )
-        with context.begin_transaction():
-            context.run_migrations()
+    try:
+        with connectable.connect() as connection:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata,
+                compare_type=True,
+            )
+            with context.begin_transaction():
+                context.run_migrations()
+    finally:
+        connectable.dispose()
 
 
 if context.is_offline_mode():

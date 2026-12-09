@@ -82,7 +82,12 @@ def readiness(request: Request) -> JSONResponse:
             raise ValueError("Secure cookies are required.")
         Fernet(settings.require("token_encryption_key").encode())
         settings.require("session_secret")
-        settings.require("github_webhook_secret")
+        if http_preview:
+            settings.require("github_app_client_id")
+            settings.require("github_app_client_secret")
+            settings.require("github_app_slug")
+        else:
+            settings.require("github_webhook_secret")
         checks["configuration"] = "ok"
     except (ValueError, RuntimeError):
         checks["configuration"] = "unavailable"

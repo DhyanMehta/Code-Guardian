@@ -1,0 +1,5 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "installCommand": "python -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r requirements.txt && python -m pip check"
+}

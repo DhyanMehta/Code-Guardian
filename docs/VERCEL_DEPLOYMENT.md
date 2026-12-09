@@ -1,8 +1,9 @@
 # Vercel HTTP preview and free-tier feasibility
 
 The current artifact is an HTTP compatibility preview for a personal,
-non-commercial Vercel Hobby pilot. Review intake, GitHub webhook processing,
-auto-fix and custom standards uploads return HTTP 503 in this profile. The local
+non-commercial Vercel Hobby pilot. Preview writes are limited to OAuth callback,
+installation access refresh and logout. Review intake, GitHub webhook processing,
+auto-fix, review settings and standards writes return HTTP 503 in this profile. The local
 FastAPI entrypoint and durable worker remain the complete development path.
 
 ## Preview deployment
@@ -10,7 +11,10 @@ FastAPI entrypoint and durable worker remain the complete development path.
 1. Use a clean checkout of the implementation commit as the source. Use a
    separate Hobby preview project for the backend with repository root as its
    Root Directory and the FastAPI preset. Its entrypoint is `app.py` and its
-   dependency manifest is the root `requirements.txt`. Vercel documents Python
+   dependency manifest is the root `requirements.txt`, the hash-locked closure
+   generated from `requirements-http.in`. The install command in `vercel.json`
+   explicitly selects this file and requires hashes and binary wheels. The root
+   `.python-version` selects Python 3.12. Vercel documents Python
    3.12 as the default and a 500 MB standard uncompressed function limit. Confirm
    the selected Python version, package source and build output on the hosted
    preview before sharing it. [FastAPI deployment](https://vercel.com/docs/frameworks/backend/fastapi) · [Python runtime](https://vercel.com/docs/functions/runtimes/python)
@@ -18,9 +22,8 @@ FastAPI entrypoint and durable worker remain the complete development path.
    [Neon setup](NEON_DATABASE_SETUP.md). Set `COOKIE_SECURE=true`,
    `LEGACY_PAT_ENABLED=false` and exact HTTPS `CORS_ALLOWED_ORIGINS`. Provide
    staging values for `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY`,
-   `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` and `GITHUB_APP_SLUG` if
-   exercising OAuth. The current health configuration check also requires a
-   staging `GITHUB_WEBHOOK_SECRET` value. No scanner, Groq or Pinecone credentials
+   `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET` and `GITHUB_APP_SLUG`.
+   Preview readiness checks these OAuth settings. No scanner, Groq or Pinecone credentials
    are needed to start the preview.
 3. Check `GET /health/live` and `GET /health/ready`. Preview readiness checks
    the DB migration head and configuration and includes `review_execution: disabled`.
@@ -54,3 +57,21 @@ the last qualified artifact and configuration on the preview project. This slice
 adds no schema revision. If a later rollout writes new data, retain queue and
 delivery identities and rehearse restore on an isolated environment before
 switching database or vector versions.
+
+## Regenerate and verify the HTTP dependency lock
+
+From the repository root with `backend/venv` active, use uv 0.13.5 to
+resolve the Python 3.12 Linux x86-64 dependency closure.
+
+```sh
+uv pip compile requirements-http.in --python-version 3.12 \
+  --python-platform x86_64-manylinux_2_28 --only-binary :all: \
+  --generate-hashes --no-header --output-file requirements.txt
+```
+
+The HTTP CI job downloads only hash-checked wheels, installs them in a second
+clean environment with the index disabled, runs `pip check` and exercises the
+actual ASGI entry point with synthetic OAuth and an in-memory test database.
+Record the selected Python interpreter, install command and function bundle
+from the first authorized Vercel build. The local wheel and dependency sizes
+measure inputs to that build.

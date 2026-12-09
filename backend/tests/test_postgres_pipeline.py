@@ -49,6 +49,31 @@ def pg(monkeypatch):
         admin.dispose()
 
 
+def test_pooled_application_transactions_rollback_and_reconnect(pg, monkeypatch):
+    from sqlalchemy.exc import DBAPIError
+    from backend.db import database
+
+    direct, _, _ = pg
+    # Exercise real PostgreSQL transactions through the serverless engine settings.
+    # The disposable server is direct PostgreSQL, so Neon itself remains unverified.
+    monkeypatch.setattr(database, "is_neon_pooler", lambda url: True)
+    engine = database.create_application_engine(direct.url.render_as_string(hide_password=False))
+    try:
+        with engine.connect() as connection:
+            first_pid = connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+            assert connection.execute(text("SHOW statement_timeout")).scalar_one() == "30s"
+            assert connection.execute(text("SHOW lock_timeout")).scalar_one() == "10s"
+            with pytest.raises(DBAPIError):
+                connection.execute(text("SELECT 1 / 0"))
+            connection.rollback()
+            assert connection.execute(text("SELECT 1")).scalar_one() == 1
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT pg_backend_pid()")).scalar_one() != first_pid
+            assert connection.execute(text("SHOW statement_timeout")).scalar_one() == "30s"
+    finally:
+        engine.dispose()
+
+
 def test_migrations_roundtrip_and_running_constraint(pg):
     engine, factory, cfg = pg
     with factory() as db:

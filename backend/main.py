@@ -16,6 +16,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from backend.api import auth, autofix, health, installations, metrics, reviews, standards, webhooks, profile
+from backend.api.runtime import PREVIEW_ALLOWED_WRITES, PREVIEW_UNAVAILABLE, PREVIEW_WRITE_METHODS
 from backend.config import get_settings
 
 logging.basicConfig(level=logging.INFO)
@@ -61,10 +62,13 @@ def create_app(*, http_preview: bool = False) -> FastAPI:
     async def protect_browser_mutations(request: Request, call_next):
         if http_preview and not get_settings().cookie_secure and not request.url.path.startswith("/health/"):
             return JSONResponse({"detail": "The HTTP preview requires secure cookies."}, status_code=503)
-        if request.method in {"POST", "PATCH", "DELETE", "PUT"} and request.url.path != "/webhooks/github":
+        if request.method in PREVIEW_WRITE_METHODS and request.url.path != "/webhooks/github":
             origin = request.headers.get("origin")
             if (origin and origin not in _cors_origins) or (not origin and request.headers.get("sec-fetch-site") == "cross-site"):
                 return JSONResponse({"detail": "Origin is not allowed."}, status_code=403)
+        if http_preview and request.method in PREVIEW_WRITE_METHODS:
+            if (request.method, request.url.path) not in PREVIEW_ALLOWED_WRITES:
+                return JSONResponse({"detail": PREVIEW_UNAVAILABLE}, status_code=503)
         response = await call_next(request)
         if request.url.path == "/auth/github/callback":
             response.delete_cookie("oauth_state", secure=get_settings().cookie_secure, httponly=True, samesite="lax")

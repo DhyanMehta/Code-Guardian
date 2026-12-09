@@ -1,5 +1,37 @@
 # Production implementation status
 
+## Phase 1 — Production foundation
+
+- `requirements-http.in`, `requirements.txt`, `.python-version` and
+  `vercel.json` pin the Linux HTTP package and explicitly select the
+  hash-checked install in the Vercel builder. The clean Linux CI job downloads
+  wheels before installing offline and runs `scripts/verify_http_preview.py`.
+  On disposable Ubuntu 24.04 x86-64 with Python 3.12.3, 32 hash-verified
+  wheels installed with the index disabled. `pip check` and the ASGI
+  health, synthetic OAuth, encryption and mutation checks passed. The
+  wheelhouse was 19 MiB and the installed dependencies were 87 MiB.
+- `backend/main.py`, `backend/api/runtime.py` and `backend/api/health.py`
+  restrict preview writes to the three OAuth/session paths and require OAuth
+  configuration for preview readiness. Local route behavior remains covered by
+  the existing suites.
+- `backend/db/migrations/env.py` checks both configured and supplied migration
+  connections for recognized Neon pooler URLs. A PostgreSQL regression exercises
+  the serverless engine's transaction settings, rollback and fresh connection.
+- Local Windows checks passed with Python 3.11.9 and a disposable UTF-8
+  PostgreSQL 18 instance. With both PG and real-scanner opt-ins enabled,
+  `python -B -m pytest backend/tests -p no:cacheprovider --tb=short` yielded
+  604 passed and four collection warnings. `npm.cmd test --prefix frontend`
+  yielded 276 passed and `npm.cmd run build --prefix frontend` passed.
+  Eight CI shell blocks and the Vercel install command passed Bash syntax checks.
+- Hosted Actions, the actual Vercel artifact and Neon pooler behavior remain
+  blocked pending authorized access. The secret gate still detects four tracked
+  fixture matches and two additional historical matches. Fixture intent is
+  evident but credential provenance remains unverified. No exceptions apply.
+- This phase addresses T6 and T7 and strengthens the connection boundary for T8.
+  All work used local tooling and publicly available packages. Hosted cost was $0.
+
+## Phase 0 baseline
+
 Pilot baseline on December 9, 2026: `codex/durable-review-pipeline` at
 `46448830b061b1e448c8215142e80d2c514b3a32`. The published ref matched the audited
 commit. This milestone is on `codex/production-hardening-vercel`.

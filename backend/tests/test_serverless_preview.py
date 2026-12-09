@@ -18,16 +18,43 @@ from backend.db.database import create_application_engine, require_session_conne
     ("/reviews/1/autofix/approve", {}),
     ("/reviews/1/autofix/reject", {}),
     ("/installations/1/standards", {"files": {"file": ("rules.md", b"# Example")}}),
+    ("/installations/1/standards", {"method": "DELETE"}),
+    ("/installations/1/settings", {"method": "PATCH"}),
+    ("/profile/review-mode", {"method": "PATCH"}),
 ])
 def test_http_preview_blocks_local_execution(monkeypatch, path, data):
     from backend import main
 
     monkeypatch.setattr(main, "get_settings", lambda: Settings(_env_file=None, cookie_secure=True))
     preview = main.create_app(http_preview=True)
-    response = TestClient(preview).post(path, **data)
+    def unexpected_dependency():
+        pytest.fail("A blocked route reached the database")
+
+    from backend.db.database import get_db
+
+    preview.dependency_overrides[get_db] = unexpected_dependency
+    options = data.copy()
+    method = options.pop("method", "POST")
+    response = TestClient(preview).request(method, path, **options)
     assert response.status_code == 503
     assert response.json()["detail"] == "This operation is unavailable in the HTTP preview."
 
+
+def test_new_mutation_is_blocked_before_body_parsing(monkeypatch):
+    from fastapi import Body
+    from backend import main
+
+    monkeypatch.setattr(main, "get_settings", lambda: Settings(_env_file=None, cookie_secure=True))
+    preview = main.create_app(http_preview=True)
+
+    @preview.post("/new-mutation")
+    def new_mutation(payload: dict = Body()):
+        pytest.fail("An unreviewed mutation reached its handler")
+
+    response = TestClient(preview).post(
+        "/new-mutation", content=b"{invalid", headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 503
 
 def test_http_preview_labels_readiness_without_worker_or_chroma(monkeypatch):
     from backend import main
