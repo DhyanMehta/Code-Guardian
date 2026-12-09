@@ -1,6 +1,30 @@
 # Production implementation status
 
+## Phase 2 — Secure and durable review execution (partial)
+
+- `backend/tools/sandbox_evidence.py` implements the trusted-side Bandit
+  contract for T1. It bounds and hashes the Python snapshot, validates scanner
+  exit codes and JSON against submitted paths and line ranges, and retains safe
+  partial findings on incomplete coverage. It has no credentials or provider
+  dependency.
+- `backend/tests/test_tools/test_sandbox_evidence.py` passed 13 tests with
+  Python 3.11.9 and Bandit 1.8.2. Two tests ran real Bandit against harmless
+  clean and B101 fixtures. The other tests verify invalid paths and results,
+  size bounds, process failure and safe partial evidence.
+- Hosted isolation is blocked pending an authorized Hobby project. Prove
+  deny-all DNS and HTTPS, absence of sensitive environment variables,
+  writable storage and output bounds, timeout and cancellation cleanup with a
+  prebuilt scanner bundle before accepting repository source. The local Bandit
+  checks establish evidence parsing. They do not exercise the Vercel firewall,
+  process limits or microVM lifecycle.
+- Durable dispatch and executor ownership for T8 remain unimplemented. No
+  hosted intake, subscriber, schema change or GitHub delivery was enabled.
+  Subsequent phases still require the Phase 2 execution boundary. Hosted cost
+  was $0.
+
 ## Phase 1 — Production foundation
+
+Local implementation commit `520d397933882336746cf9e1efad869bd5f47545`.
 
 - `requirements-http.in`, `requirements.txt`, `.python-version` and
   `vercel.json` pin the Linux HTTP package and explicitly select the
