@@ -30,54 +30,63 @@ async def lifespan(app: FastAPI):
     logger.info("CodeGuardian AI backend shutting down.")
 
 
-app = FastAPI(
-    title="CodeGuardian AI",
-    description=(
-        "Autonomous multi-agent code review and DevSecOps platform. "
-        "Session 8: GitHub App multi-tenant reviews, OAuth, and installations."
-    ),
-    version="0.1.0",
-    lifespan=lifespan,
-)
+def create_app(*, http_preview: bool = False) -> FastAPI:
+    app = FastAPI(
+        title="CodeGuardian AI",
+        description=(
+            "Autonomous multi-agent code review and DevSecOps platform. "
+            "Session 8: GitHub App multi-tenant reviews, OAuth, and installations."
+        ),
+        version="0.1.0",
+        lifespan=lifespan,
+    )
 
-# The dashboard is served from a separate dev-server origin, so the browser needs
-# CORS headers to call this API at all. An explicit origin list rather than "*":
-# these endpoints push branches and record human approvals, so an arbitrary page
-# must not be able to drive them.
-_cors_origins = get_settings().cors_origins()
-logger.info("CORS allowed origins: %s", _cors_origins or "(none configured)")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_cors_origins,
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization"],
-)
+    app.state.http_preview = http_preview
 
-@app.middleware("http")
-async def protect_browser_mutations(request: Request, call_next):
-    if request.method in {"POST", "PATCH", "DELETE", "PUT"} and request.url.path != "/webhooks/github":
-        origin = request.headers.get("origin")
-        if (origin and origin not in _cors_origins) or (not origin and request.headers.get("sec-fetch-site") == "cross-site"):
-            return JSONResponse({"detail": "Origin is not allowed."}, status_code=403)
-    response = await call_next(request)
-    if request.url.path == "/auth/github/callback":
-        response.delete_cookie("oauth_state", secure=get_settings().cookie_secure, httponly=True, samesite="lax")
-    return response
+    # The dashboard is served from a separate dev-server origin, so the browser needs
+    # CORS headers to call this API at all. An explicit origin list rather than "*":
+    # these endpoints push branches and record human approvals, so an arbitrary page
+    # must not be able to drive them.
+    _cors_origins = get_settings().cors_origins()
+    logger.info("CORS allowed origins: %s", _cors_origins or "(none configured)")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization"],
+    )
 
-app.include_router(health.router)
-app.include_router(webhooks.router)
-app.include_router(reviews.router)
-app.include_router(metrics.router)
-app.include_router(autofix.router)
-app.include_router(auth.router)
-app.include_router(installations.router)
-app.include_router(standards.router)
-app.include_router(profile.router)
+    @app.middleware("http")
+    async def protect_browser_mutations(request: Request, call_next):
+        if http_preview and not get_settings().cookie_secure and not request.url.path.startswith("/health/"):
+            return JSONResponse({"detail": "The HTTP preview requires secure cookies."}, status_code=503)
+        if request.method in {"POST", "PATCH", "DELETE", "PUT"} and request.url.path != "/webhooks/github":
+            origin = request.headers.get("origin")
+            if (origin and origin not in _cors_origins) or (not origin and request.headers.get("sec-fetch-site") == "cross-site"):
+                return JSONResponse({"detail": "Origin is not allowed."}, status_code=403)
+        response = await call_next(request)
+        if request.url.path == "/auth/github/callback":
+            response.delete_cookie("oauth_state", secure=get_settings().cookie_secure, httponly=True, samesite="lax")
+        return response
+
+    app.include_router(health.router)
+    app.include_router(webhooks.router)
+    app.include_router(reviews.router)
+    app.include_router(metrics.router)
+    app.include_router(autofix.router)
+    app.include_router(auth.router)
+    app.include_router(installations.router)
+    app.include_router(standards.router)
+    app.include_router(profile.router)
 
 
-@app.get("/", tags=["meta"])
-def root() -> dict[str, str]:
-    """Basic service banner."""
-    return {"service": "CodeGuardian AI", "version": app.version, "docs": "/docs"}
-# Reload trigger
+    @app.get("/", tags=["meta"])
+    def root() -> dict[str, str]:
+        """Basic service banner."""
+        return {"service": "CodeGuardian AI", "version": app.version, "docs": "/docs"}
+
+    return app
+
+
+app = create_app()

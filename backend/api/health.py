@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from backend.config import get_settings
@@ -21,7 +21,7 @@ def liveness() -> dict[str, str]:
 
 
 @router.get("/ready")
-def readiness() -> JSONResponse:
+def readiness(request: Request) -> JSONResponse:
     """Readiness probe.
 
     Checks that dependencies (PostgreSQL, ChromaDB) are reachable. Degrades
@@ -29,6 +29,7 @@ def readiness() -> JSONResponse:
     with per-dependency detail and a 503 status rather than raising.
     """
     settings = get_settings()
+    http_preview = request.app.state.http_preview
     checks: dict[str, str] = {}
 
     # --- PostgreSQL ---
@@ -50,31 +51,35 @@ def readiness() -> JSONResponse:
                 raise RuntimeError("Database migration required.")
         checks["database"] = "ok"
     except Exception as exc:  # noqa: BLE001 - readiness must never raise
-        logger.warning("Readiness: database check failed: %s", exc)
+        logger.warning("Readiness: database check failed (%s).", type(exc).__name__)
         checks["database"] = "unavailable"
 
-    # --- ChromaDB (local persistent client) ---
-    try:
-        import chromadb
+    if not http_preview:
+        # --- ChromaDB (local persistent client) ---
+        try:
+            import chromadb
 
-        from backend.rag.ingest import resolve_active_collection
-        collection = chromadb.PersistentClient(path=settings.chroma_persist_dir).get_collection(resolve_active_collection())
-        if collection.count() == 0:
-            raise RuntimeError("Default standards are empty.")
-        checks["chromadb"] = "ok"
-    except Exception as exc:  # noqa: BLE001 - readiness must never raise
-        logger.warning("Readiness: chromadb check failed: %s", exc)
-        checks["chromadb"] = "unavailable"
+            from backend.rag.ingest import resolve_active_collection
+            collection = chromadb.PersistentClient(path=settings.chroma_persist_dir).get_collection(resolve_active_collection())
+            if collection.count() == 0:
+                raise RuntimeError("Default standards are empty.")
+            checks["chromadb"] = "ok"
+        except Exception as exc:  # noqa: BLE001 - readiness must never raise
+            logger.warning("Readiness: chromadb check failed: %s", exc)
+            checks["chromadb"] = "unavailable"
 
-    try:
-        from datetime import datetime, timezone, timedelta
-        with engine.connect() as conn:
-            last = conn.execute(text("SELECT updated_at FROM worker_heartbeat WHERE id=1")).scalar()
-        checks["worker"] = "ok" if last and last >= datetime.now(timezone.utc) - timedelta(seconds=90) else "unavailable"
-    except Exception:
-        checks["worker"] = "unavailable"
+        try:
+            from datetime import datetime, timezone, timedelta
+            with engine.connect() as conn:
+                last = conn.execute(text("SELECT updated_at FROM worker_heartbeat WHERE id=1")).scalar()
+            checks["worker"] = "ok" if last and last >= datetime.now(timezone.utc) - timedelta(seconds=90) else "unavailable"
+        except Exception:
+            checks["worker"] = "unavailable"
+
     try:
         from cryptography.fernet import Fernet
+        if http_preview and not settings.cookie_secure:
+            raise ValueError("Secure cookies are required.")
         Fernet(settings.require("token_encryption_key").encode())
         settings.require("session_secret")
         settings.require("github_webhook_secret")
@@ -83,7 +88,11 @@ def readiness() -> JSONResponse:
         checks["configuration"] = "unavailable"
     ready = all(v == "ok" for v in checks.values())
     status_code = 200 if ready else 503
+    body = {"status": "ready" if ready else "not_ready", "checks": checks}
+    if http_preview:
+        body["mode"] = "http_preview"
+        body["review_execution"] = "disabled"
     return JSONResponse(
         status_code=status_code,
-        content={"status": "ready" if ready else "not_ready", "checks": checks},
+        content=body,
     )

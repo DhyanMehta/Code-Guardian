@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+psycopg2://guardian:guardian@localhost:5432/codeguardian"
     )
+    database_url_unpooled: str = ""
     chroma_persist_dir: str = str(_PROJECT_ROOT / "chroma_db")
 
     # Dashboard. Comma-separated origins allowed to call the API from a browser.

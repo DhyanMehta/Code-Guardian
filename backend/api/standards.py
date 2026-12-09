@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from backend.api.auth import get_current_user
 from backend.api.installations import _verify_user_installation_access
+from backend.api.runtime import require_local_execution
 from backend.db.database import get_db
 from backend.db.models import User
 from backend.rag.ingest import IngestError, delete_custom, ingest_custom, new_collection_name
@@ -29,7 +30,7 @@ router = APIRouter(prefix="/installations", tags=["standards"])
 MAX_STANDARDS_SIZE_BYTES = 512 * 1024  # 512 KB
 
 
-@router.post("/{installation_id}/standards")
+@router.post("/{installation_id}/standards", dependencies=[Depends(require_local_execution)])
 async def upload_installation_standards(
     installation_id: int,
     file: UploadFile = File(...),

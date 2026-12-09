@@ -1,0 +1,133 @@
+name: Verification
+
+on: [pull_request, push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16.16-alpine
+        env:
+          POSTGRES_USER: codeguardian_ci
+          POSTGRES_PASSWORD: disposable-ci-only
+          POSTGRES_DB: codeguardian_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U codeguardian_ci -d codeguardian_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CODEGUARDIAN_TEST_POSTGRES: '1'
+      ANONYMIZED_TELEMETRY: 'False'
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Prepare offline tests
+        run: |
+          python -m venv backend/venv
+          source backend/venv/bin/activate
+          command -v python
+          python -m pip install -r backend/requirements.txt
+          python -m pip check
+          npm ci --prefix backend/tools/parser --ignore-scripts --no-audit --no-fund
+      - name: Test backend and migrations
+        env:
+          DATABASE_URL: postgresql+psycopg2://codeguardian_ci:disposable-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/codeguardian_ci
+        run: |
+          source backend/venv/bin/activate
+          python -m compileall -q -x '(^|/)(venv|node_modules)/' app.py backend
+          python -B -m pytest backend/tests -p no:cacheprovider --tb=short
+
+  http-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Import HTTP preview with only HTTP dependencies
+        run: |
+          python -m venv backend/venv
+          source backend/venv/bin/activate
+          command -v python
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python -B -c 'from app import app; assert app.state.http_preview'
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm test
+      - run: npm run build
+        env:
+          VITE_API_BASE_URL: /api
+
+  secret-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify scanner and check release tree plus changed commits
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -eu
+          version=8.30.1
+          archive="gitleaks_${version}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --max-time 60 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${archive}" \
+            --output "$RUNNER_TEMP/$archive"
+          cd "$RUNNER_TEMP"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $archive" | sha256sum --check
+          tar -xzf "$archive" gitleaks
+          cd "$GITHUB_WORKSPACE"
+          printf '[extend]\nuseDefault = true\n' >"$RUNNER_TEMP/gitleaks.toml"
+          touch "$RUNNER_TEMP/gitleaksignore"
+          # Keep findings out of hosted logs, even if a rule has a sensitive description.
+          scan() {
+            if ! "$RUNNER_TEMP/gitleaks" "$@" --redact=100 --no-banner --ignore-gitleaks-allow \
+              --config "$RUNNER_TEMP/gitleaks.toml" --gitleaks-ignore-path "$RUNNER_TEMP/gitleaksignore" \
+              >"$RUNNER_TEMP/gitleaks.log" 2>&1; then
+              echo "::error::Gitleaks found a match or failed. Investigate locally with redaction."
+              return 1
+            fi
+          }
+          git archive --format=tar HEAD >"$RUNNER_TEMP/release.tar"
+          mkdir "$RUNNER_TEMP/release-tree"
+          tar -xf "$RUNNER_TEMP/release.tar" -C "$RUNNER_TEMP/release-tree"
+          scan dir "$RUNNER_TEMP/release-tree"
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]; then
+            git cat-file -e "$BASE_SHA^{commit}"
+            scan git --log-opts="$BASE_SHA..HEAD" .
+          else
+            scan git --log-opts="-1 HEAD" .
+          fi

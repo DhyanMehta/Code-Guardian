@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.api.auth import get_current_user
+from backend.api.runtime import require_local_execution
 from backend.db.database import get_db
 from backend.db.models import Installation, User, UserInstallation
 from backend.services.review_service import create_review
@@ -207,7 +208,8 @@ def list_installation_repo_pulls(
         ) from exc
 
 
-@router.post("/{installation_id}/repos/{owner}/{repo}/pulls/{number}/review", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/{installation_id}/repos/{owner}/{repo}/pulls/{number}/review", status_code=status.HTTP_202_ACCEPTED,
+             dependencies=[Depends(require_local_execution)])
 def trigger_review(
     installation_id: int,
     owner: str,

@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session, object_session
 from backend.agents._validation import validate_drafted_docstring, validate_drafted_test
 from backend.agents._validation import find_function, safe_workspace_path
 from backend.config import get_settings
+from backend.db.database import require_session_connection
 from backend.db.models import Finding, Review, User
 from sqlalchemy import update, text
 from backend.tools.git_auth import git_auth, git_environment
@@ -60,6 +61,7 @@ def create_autofix(db: Session, review_id: int, *, user: User | None = None) -> 
     engine = db.get_bind()
     if engine.dialect.name != "postgresql":
         return _create_autofix(db, review_id, user=user)
+    require_session_connection(engine.url)
     with engine.connect() as lock:
         if not lock.execute(text("SELECT pg_try_advisory_lock(79301, :id)"), {"id": review_id}).scalar():
             raise AutofixError("Auto-fix already exists or is being created.")

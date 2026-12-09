@@ -12,8 +12,10 @@ import json
 import os
 import uuid
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import chromadb
+if TYPE_CHECKING:
+    import chromadb
 
 from backend.config import get_settings
 
@@ -129,6 +131,7 @@ def _load_source_documents(standards_dir: Path | None = None) -> list[tuple[str,
 
 def _get_chroma_client(persist_dir: str | None = None) -> chromadb.ClientAPI:
     """Create a PersistentClient, raising ChromaConnectionError on failure."""
+    import chromadb
     resolved_dir = persist_dir or get_settings().chroma_persist_dir
     try:
         return chromadb.PersistentClient(path=resolved_dir)
@@ -261,6 +264,8 @@ def delete_custom(
 
     Returns True if deleted, False if it did not exist.
     """
+    from chromadb.errors import NotFoundError
+
     client = _get_chroma_client(persist_dir)
     collection_name = get_custom_collection_name(installation_id)
     try:
@@ -271,7 +276,7 @@ def delete_custom(
             installation_id,
         )
         return True
-    except chromadb.errors.NotFoundError:
+    except NotFoundError:
         return False
     except Exception as exc:
         logger.warning(

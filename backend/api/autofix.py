@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.api.auth import get_current_user
+from backend.api.runtime import require_local_execution
 from backend.db.database import get_db
 from backend.db.models import Review, User
 from backend.services.authorization import require_repo
@@ -29,7 +30,7 @@ from backend.services.autofix_service import (
     reject_autofix,
 )
 
-router = APIRouter(prefix="/reviews", tags=["autofix"])
+router = APIRouter(prefix="/reviews", tags=["autofix"], dependencies=[Depends(require_local_execution)])
 
 
 class ApproveRequest(BaseModel):

@@ -54,10 +54,11 @@ def run_next(did_review=None):
     logging.basicConfig(level=logging.INFO)
     if os.name != "nt" and multiprocessing.current_process().name != "MainProcess":
         os.setsid()
-    from backend.db.database import get_engine, get_sessionmaker
+    from backend.db.database import get_engine, get_sessionmaker, require_session_connection
     from backend.db.models import Review
     from backend.services.review_service import run_review, deliver_report
     engine = get_engine()
+    require_session_connection(engine.url)
     with engine.connect() as lock_connection:
         if engine.dialect.name != "postgresql":
             raise RuntimeError("The durable worker requires PostgreSQL.")

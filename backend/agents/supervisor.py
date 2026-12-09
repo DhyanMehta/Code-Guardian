@@ -15,10 +15,11 @@ from __future__ import annotations
 import logging
 from dataclasses import asdict
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
+if TYPE_CHECKING:
+    from langgraph.graph import StateGraph
+    from langgraph.types import Send
 
 from backend.agents.state import AgentOutcome, ReviewState
 
@@ -168,6 +169,8 @@ def _run_documentation_node(state: ReviewState) -> dict[str, Any]:
 
 def _fan_out(state: ReviewState) -> list[Send]:
     """Conditional edge that dispatches all four agents in parallel."""
+    from langgraph.types import Send
+
     return [
         Send("security", state),
         Send("quality", state),
@@ -201,6 +204,7 @@ def _aggregate(state: ReviewState) -> dict[str, Any]:
 
 def build_supervisor_graph(progress=None, *, analysis_deadline=None, checkpoints=None, provider_request_limit=None) -> StateGraph:
     """Construct and compile the supervisor StateGraph."""
+    from langgraph.graph import END, START, StateGraph
     from threading import Event, Lock
     from backend.tools.review_budget import ProviderRequestBudget, provider_request_budget
 

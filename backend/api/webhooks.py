@@ -23,6 +23,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, 
 from sqlalchemy.orm import Session
 
 from backend.config import get_settings
+from backend.api.runtime import require_local_execution
 from backend.db.database import get_db
 from backend.db.models import Installation, User
 from backend.services.review_service import create_review
@@ -215,7 +216,7 @@ def _resolve_installation(
 # --------------------------------------------------------------------------- #
 
 
-@router.post("/github", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/github", status_code=status.HTTP_202_ACCEPTED, dependencies=[Depends(require_local_execution)])
 async def github_webhook(
     request: Request,
     background_tasks: BackgroundTasks,
