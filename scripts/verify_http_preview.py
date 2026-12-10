@@ -78,6 +78,9 @@ async def verify():
                 )
                 assert callback.status_code == 200
                 assert (await client.get("/auth/me")).status_code == 200
+                bad_origin = await client.post("/auth/logout", headers={"Origin": "https://untrusted.example"})
+                assert bad_origin.status_code == 403
+                assert (await client.get("/auth/me")).status_code == 200
                 for method, path in (
                     ("POST", "/webhooks/github"),
                     ("POST", "/installations/1/repos/owner/repo/pulls/1/review"),
