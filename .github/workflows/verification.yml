@@ -129,6 +129,7 @@ jobs:
       - name: Verify scanner and check release tree plus changed commits
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -eu
           version=8.30.1
@@ -142,6 +143,8 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           printf '[extend]\nuseDefault = true\n' >"$RUNNER_TEMP/gitleaks.toml"
           touch "$RUNNER_TEMP/gitleaksignore"
+          python3 -B -m scripts.verify_gitleaks_detector "$RUNNER_TEMP/gitleaks" \
+            "$RUNNER_TEMP/gitleaks.toml" "$RUNNER_TEMP/gitleaksignore"
           # Keep findings out of hosted logs, even if a rule has a sensitive description.
           scan() {
             if ! "$RUNNER_TEMP/gitleaks" "$@" --redact=100 --no-banner --ignore-gitleaks-allow \
@@ -159,5 +162,14 @@ jobs:
             git cat-file -e "$BASE_SHA^{commit}"
             scan git --log-opts="$BASE_SHA..HEAD" .
           else
-            scan git --log-opts="-1 HEAD" .
+            # A first branch push has an all-zero before SHA. Include every
+            # commit unique to that branch, even if HEAD removed the literal.
+            default_ref="refs/remotes/origin/$DEFAULT_BRANCH"
+            git check-ref-format "$default_ref"
+            base=$(git merge-base HEAD "$default_ref" 2>/dev/null || true)
+            if [[ -n "$base" && "$base" != "$(git rev-parse HEAD)" ]]; then
+              scan git --log-opts="$base..HEAD" .
+            else
+              scan git --log-opts="HEAD" .
+            fi
           fi
