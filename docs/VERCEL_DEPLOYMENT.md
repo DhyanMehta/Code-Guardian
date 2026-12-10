@@ -29,12 +29,20 @@ FastAPI entrypoint and durable worker remain the complete development path.
    the DB migration head and configuration and includes `review_execution: disabled`.
    Confirm a request to each unavailable operation returns 503 before registering
    a live callback or adding any repository.
-4. For the future second project set Root Directory to `frontend`, preset Vite,
-   build `npm run build`, output `dist` and `VITE_API_BASE_URL=/api`. Configure an
-   external rewrite from `/api/:path*` to the backend preview origin plus
-   `/:path*`, before the SPA navigation fallback. Verify cookie behavior and that
-   API errors cannot fall through to static HTML. The environment-specific rewrite
-   and browser proof are pending. [Vercel rewrites](https://vercel.com/docs/routing/rewrites)
+4. For the second project use a separate clean staging copy and set Root
+   Directory to `frontend`. From the activated repository venv, run
+   `python -B -m scripts.prepare_vercel_frontend --frontend-dir <staging-copy>/frontend --backend-origin <https-staging-backend.vercel.app>`.
+   The generated `vercel.json` sends `/api` requests to the exact HTTP preview
+   origin and serves `index.html` for the app's browser routes. Point it at the
+   HTTP preview build. The synthetic Bandit pilot has no dashboard API. Keep the
+   generated config in the staging copy. Build the Vite project and test reloads
+   of `/auth/callback`, `/repos/:owner/:repo`, and `/reviews/:reviewId`. Verify a
+   backend 404 remains an API response and genuine site assets still load.
+   Confirm an approved staging OAuth callback sets a secure cookie used by
+   `/api/auth/me` and that an untrusted Origin cannot invoke a mutation. Hosted
+   deployment protection and rewrite compatibility must be proven on the two
+   projects. Keep protection credentials in operator or server-only settings.
+   [Vercel rewrites](https://vercel.com/docs/routing/rewrites)
 5. When authorized, use separate staging GitHub App settings. Callback points to
    the frontend `/auth/callback`, setup to frontend `/auth/install`, and webhook
    later to backend `/webhooks/github`. Keep webhook ingress disabled until the

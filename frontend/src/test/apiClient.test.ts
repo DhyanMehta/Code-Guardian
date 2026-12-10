@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, request } from '../api/client';
 import { ContractError, parseAccepted, parseDecision } from '../api/contracts';
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 describe('API transport and contracts', () => {
   it('sends cookies and validates numeric trigger identity', async () => {
     const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ status: 'accepted', review_id: 9 }), { status: 202 }));
@@ -26,5 +29,14 @@ describe('API transport and contracts', () => {
     await request('/upload', v => v, { method: 'POST', body });
     expect(fetch.mock.calls[0][1].body).toBe(body);
     expect(fetch.mock.calls[0][1].headers).toBeUndefined();
+  });
+  it('uses the same-origin staging API prefix and includes session cookies', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', '/api');
+    vi.resetModules();
+    const { request: stagingRequest } = await import('../api/client');
+    const fetch = vi.fn().mockResolvedValue(new Response('{}'));
+    vi.stubGlobal('fetch', fetch);
+    await stagingRequest('/auth/me', value => value);
+    expect(fetch).toHaveBeenCalledWith('/api/auth/me', expect.objectContaining({ credentials: 'include' }));
   });
 });
