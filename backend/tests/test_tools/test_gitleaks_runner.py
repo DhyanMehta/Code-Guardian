@@ -37,10 +37,10 @@ def test_parse_findings() -> None:
     assert f.severity is Severity.HIGH  # secrets are treated as high
 
 
-def test_parse_empty_and_null_are_clean() -> None:
-    assert gitleaks_runner.parse_output("") == []
-    assert gitleaks_runner.parse_output("   ") == []
-    assert gitleaks_runner.parse_output("null") == []
+def test_only_empty_array_is_clean() -> None:
+    for invalid in ("", "   ", "null"):
+        with pytest.raises(ScannerOutputError):
+            gitleaks_runner.parse_output(invalid)
     assert gitleaks_runner.parse_output("[]") == []
 
 
@@ -54,27 +54,36 @@ def test_parse_wrong_shape_raises() -> None:
         gitleaks_runner.parse_output(json.dumps({"findings": []}))
 
 
-def test_run_clean_exit_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(autouse=True)
+def _trusted_version(monkeypatch):
     monkeypatch.setattr(
-        gitleaks_runner,
-        "run_process",
-        lambda *a, **k: ProcessOutput(0, "", ""),
+        gitleaks_runner, "run_process",
+        lambda *a, **k: ProcessOutput(0, gitleaks_runner.GITLEAKS_VERSION, ""),
     )
+
+
+def _scan_result(command, records, status):
+    report_path = command[command.index("--report-path") + 1]
+    with open(report_path, "w", encoding="utf-8") as fh:
+        json.dump(records, fh)
+    return status
+
+
+def test_run_clean_exit_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitleaks_runner, "_scan", lambda command, **kw: _scan_result(command, [], 0))
     assert gitleaks_runner.run("path") == []
 
 
 def test_run_findings_exit_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _fake_run_process(scanner, command, *, timeout, cwd=None):
-        # Emulate gitleaks writing its JSON report to the --report-path target.
-        report_path = command[command.index("--report-path") + 1]
-        with open(report_path, "w", encoding="utf-8") as fh:
-            json.dump(_SAMPLE, fh)
-        return ProcessOutput(1, "", "")
+    def _fake_scan(command, *, timeout):
+        assert "--redact=100" in command and "dir" in command
+        return _scan_result(command, _SAMPLE, 1)
 
-    monkeypatch.setattr(gitleaks_runner, "run_process", _fake_run_process)
+    monkeypatch.setattr(gitleaks_runner, "_scan", _fake_scan)
     findings = gitleaks_runner.run("path")
     assert len(findings) == 1
     assert findings[0].rule_id == "generic-api-key"
+    assert findings[0].message == "Potential secret detected"
 
 
 def test_run_missing_binary_is_distinct(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -82,6 +91,7 @@ def test_run_missing_binary_is_distinct(monkeypatch: pytest.MonkeyPatch) -> None
         raise ScannerNotFoundError("gitleaks", "binary not found")
 
     monkeypatch.setattr(gitleaks_runner, "run_process", _raise)
+    monkeypatch.setattr(gitleaks_runner.shutil, "which", lambda _: None)
     with pytest.raises(ScannerNotFoundError):
         gitleaks_runner.run("path")
 
@@ -89,8 +99,40 @@ def test_run_missing_binary_is_distinct(monkeypatch: pytest.MonkeyPatch) -> None
 def test_run_error_exit_code_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         gitleaks_runner,
-        "run_process",
-        lambda *a, **k: ProcessOutput(2, "", "fatal error"),
+        "_scan",
+        lambda *a, **k: 2,
     )
     with pytest.raises(ScannerExecutionError):
         gitleaks_runner.run("path")
+
+
+def test_missing_report_never_means_clean(monkeypatch):
+    monkeypatch.setattr(gitleaks_runner, "_scan", lambda *a, **kw: 0)
+    with pytest.raises(ScannerOutputError, match="could not be read"):
+        gitleaks_runner.run("path")
+
+
+def test_failed_scan_keeps_safe_partial_records(monkeypatch):
+    monkeypatch.setattr(gitleaks_runner, "_scan", lambda command, **kw: _scan_result(command, _SAMPLE, 2))
+    with pytest.raises(ScannerOutputError) as caught:
+        gitleaks_runner.run("path")
+    assert len(caught.value.partial_findings) == 1
+
+
+def test_report_size_is_bounded(monkeypatch):
+    monkeypatch.setattr(gitleaks_runner, "MAX_REPORT_BYTES", 2)
+    monkeypatch.setattr(gitleaks_runner, "_scan", lambda command, **kw: _scan_result(command, _SAMPLE, 1))
+    with pytest.raises(ScannerOutputError, match="output limit"):
+        gitleaks_runner.run("path")
+
+
+def test_process_timeout_does_not_expose_scanner_output(monkeypatch):
+    import subprocess
+    from backend.tools.results import ScannerTimeoutError
+
+    def expire(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], 1, output="synthetic private diagnostics")
+
+    monkeypatch.setattr(gitleaks_runner.subprocess, "run", expire)
+    with pytest.raises(ScannerTimeoutError, match="deadline"):
+        gitleaks_runner.run("path", timeout=1)
