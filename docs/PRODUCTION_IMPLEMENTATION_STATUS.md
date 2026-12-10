@@ -1,6 +1,6 @@
 # Production implementation status
 
-## Phase 2 — Secure and durable review execution (partial)
+## Phase 2 — Secure and durable review execution (PARTIAL)
 
 Local scanner contract commit `c368e250d197e7942f14542b174d51ab2ee57d42`.
 
@@ -30,9 +30,34 @@ Local scanner contract commit `c368e250d197e7942f14542b174d51ab2ee57d42`.
   delivery and auto-fix paths. Apply the migration before running this revision's
   local worker. The previous worker must be retired before sharing a database
   with hosted execution.
-- No hosted intake, subscriber or GitHub delivery was enabled. Queue publishing,
-  execution fencing and reconciliation remain open. Subsequent phases still
-  require the Phase 2 execution boundary. Hosted cost was $0.
+- `backend/services/hosted_dispatch.py` adds bounded publication leases,
+  stable event idempotency keys, retry/backoff, generation redrive, PostgreSQL
+  execution fencing, cancellation and abandoned guest recovery.
+  `backend/db/migrations/versions/e2a63d91ca44_hosted_execution_leases.py`
+  stores bounded state and validated synthetic evidence. Its downgrade
+  refuses to discard durable execution or publication state.
+- `backend/pilot_app.py` exposes protected synthetic fixture admission,
+  reconciliation, status and cancellation in a separate opt-in build.
+  `backend/services/pilot_subscriber.py` registers the queue receiver, and
+  `backend/tools/vercel_bandit.py` implements the deny-all Bandit snapshot
+  runner with input, process and stream limits. Public intake and GitHub
+  delivery stay off. [Protected pilot runbook](VERCEL_SYNTHETIC_PILOT.md)
+- `deploy/pilot/` contains the separate build overlay and hash locks for
+  Queue 0.11.2, Sandbox 1.3.0 and Bandit 1.8.2. The 46-wheel pilot lock
+  installed offline on Ubuntu 24.04 x86-64 with Python 3.12.3. `pip check`
+  and `python -B -m scripts.verify_pilot_sdk` passed using the real embedded
+  Vercel Queue SDK in the test process. The new CI job repeats that proof.
+- Full local backend verification with disposable UTF-8 PostgreSQL 18 and real
+  scanner opt-ins passed 629 tests with four collection warnings. The tests
+  cover a lost publish receipt, simultaneous claims, late results, cancellation,
+  lost delivery redrive and protected admission through persisted fixture
+  evidence with mocked provider boundaries. Current Alembic head is
+  `e2a63d91ca44`.
+- Hosted entitlement, private subscriber invocation, restore from the trusted
+  scanner snapshot, actual DNS/HTTPS denial, resource boundaries and cleanup
+  remain blocked on an authorized Hobby project and dedicated Neon Free
+  database. The pilot uses operator reconciliation. Hobby's daily cron does
+  not meet a short recovery target. Hosted cost was $0.
 - The full backend run passed 619 tests with four collection warnings on
   disposable UTF-8 PostgreSQL 18 with real scanners enabled. This includes
   concurrent duplicate admission, rollback, worker ownership and migration

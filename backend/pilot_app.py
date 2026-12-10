@@ -1,0 +1,105 @@
+"""Optional, separately configured FastAPI entry point for the synthetic pilot."""
+
+import asyncio
+import hmac
+import logging
+import os
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
+
+from backend.db.models import Installation, Review
+from backend.services import hosted_dispatch as dispatch
+from backend.services.hosted_pilot import (
+    BASE_SHA,
+    INSTALLATION_ID,
+    REPO_ID,
+    cleanup,
+    fixture_snapshot,
+    pilot_sessions,
+    publish_event,
+)
+from backend.services.review_outbox import enqueue_hosted_review
+
+_PILOT_ACCOUNT = "codeguardian-synthetic-fixture"
+_MAX_PILOT_REVIEWS = 8
+logger = logging.getLogger(__name__)
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.exception_handler(SQLAlchemyError)
+async def unavailable_database(_request, exc):
+    logger.warning("Pilot database operation failed (%s).", type(exc).__name__)
+    return JSONResponse({"detail": "Pilot database is unavailable."}, status_code=503)
+
+
+def require_operator(authorization: Annotated[str, Header()] = "") -> None:
+    token = os.environ.get("HOSTED_PILOT_TOKEN", "")
+    if os.environ.get("HOSTED_PILOT_ENABLED") != "1" or len(token) < 32:
+        raise HTTPException(503, "Synthetic pilot is disabled.")
+    if not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+        raise HTTPException(401, "Pilot operator credentials required.")
+
+
+@app.post("/pilot/fixtures/{fixture}", dependencies=[Depends(require_operator)], status_code=202)
+def admit_fixture(fixture: Literal["clean", "finding"], idempotency_key: Annotated[UUID, Header()]):
+    sessions = pilot_sessions()
+    snapshot = fixture_snapshot(fixture)
+    with sessions.begin() as db:
+        db.execute(insert(Installation).values(
+            id=INSTALLATION_ID, account_login=_PILOT_ACCOUNT,
+        ).on_conflict_do_nothing())
+        installation = db.scalar(select(Installation).where(Installation.id == INSTALLATION_ID).with_for_update())
+        if installation.account_login != _PILOT_ACCOUNT:
+            raise HTTPException(503, "The synthetic installation identity is unavailable.")
+        key = str(idempotency_key)
+        existing = db.scalar(select(Review.id).filter_by(
+            installation_id=INSTALLATION_ID, repo_id=REPO_ID, request_key=key,
+        ))
+        if existing is None and db.scalar(select(func.count()).select_from(Review).where(
+            Review.installation_id == INSTALLATION_ID, Review.executor == "hosted",
+        )) >= _MAX_PILOT_REVIEWS:
+            raise HTTPException(429, "Synthetic pilot review budget exhausted.")
+        try:
+            review_id, event_id = enqueue_hosted_review(
+                db, installation_id=INSTALLATION_ID, repo_id=REPO_ID,
+                repo_full_name="codeguardian/synthetic-fixture", pr_number=1 if fixture == "clean" else 2,
+                head_sha=snapshot.head_sha, base_sha=BASE_SHA, request_key=key,
+            )
+        except ValueError:
+            raise HTTPException(409, "Idempotency key already belongs to another fixture.") from None
+    logger.info("pilot admission review_id=%s event_id=%s", review_id, event_id)
+    return {"review_id": review_id, "event_id": event_id}
+
+
+@app.post("/pilot/reconcile", dependencies=[Depends(require_operator)])
+async def reconcile_pilot():
+    sessions = pilot_sessions()
+    recovered = await asyncio.to_thread(dispatch.reconcile, sessions)
+    published = await asyncio.to_thread(dispatch.dispatch, sessions, publish_event, limit=2)
+    cleaned = await cleanup(sessions)
+    logger.info("pilot reconciliation recovered=%s published=%s cleaned=%s", recovered, published, cleaned)
+    return {"recovered": recovered, "published": published, "cleaned": cleaned}
+
+
+@app.get("/pilot/status", dependencies=[Depends(require_operator)])
+def pilot_status():
+    sessions = pilot_sessions()
+    with sessions.begin() as db:
+        active, oldest = db.execute(select(func.count(), func.min(Review.created_at)).where(
+            Review.installation_id == INSTALLATION_ID,
+            Review.executor == "hosted", Review.status.in_(("pending", "running")),
+        )).one()
+    return {"active": active, "oldest_active_at": oldest}
+
+
+@app.post("/pilot/reviews/{review_id}/cancel", dependencies=[Depends(require_operator)])
+def cancel_fixture(review_id: int):
+    accepted = dispatch.cancel(pilot_sessions(), review_id, installation_id=INSTALLATION_ID)
+    logger.info("pilot cancellation review_id=%s accepted=%s", review_id, accepted)
+    return {"cancelled": accepted}

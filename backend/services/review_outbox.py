@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from backend.db.models import Review, ReviewOutbox
+from backend.db.models import Installation, Review, ReviewOutbox
 
 _SHA = re.compile(r"[0-9a-f]{40}")
 _REPO_NAME = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
@@ -41,6 +41,9 @@ def enqueue_hosted_review(
     ):
         raise ValueError("Incomplete hosted review identity.")
 
+    db.execute(select(Installation.id).where(
+        Installation.id == installation_id,
+    ).with_for_update()).scalar_one()
     statement = (
         insert(Review)
         .values(
@@ -64,5 +67,7 @@ def enqueue_hosted_review(
     )).scalar_one()
     if (review.pr_number, review.commit_sha, review.base_sha) != (pr_number, head_sha, base_sha):
         raise ValueError("A hosted request key already belongs to a different PR revision.")
-    event_id = db.execute(select(ReviewOutbox.id).filter_by(review_id=review.id)).scalar_one()
+    event_id = db.execute(select(ReviewOutbox.id).filter_by(
+        review_id=review.id, generation=review.dispatch_generation,
+    )).scalar_one()
     return review.id, event_id

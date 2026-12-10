@@ -1,0 +1,115 @@
+"""Trusted orchestration for two built-in, non-customer scan fixtures."""
+
+import asyncio
+from datetime import timedelta
+import hashlib
+import json
+import os
+from functools import lru_cache
+from uuid import UUID
+
+from sqlalchemy.orm import sessionmaker
+
+from backend.db.database import create_application_engine
+from backend.services import hosted_dispatch as dispatch
+from backend.tools import vercel_bandit
+from backend.tools.results import ScannerExecutionError, ScannerOutputError
+from backend.tools.sandbox_evidence import BanditSnapshot, SCHEMA_VERSION
+
+TOPIC = "codeguardian-bandit-pilot"
+INSTALLATION_ID = 2_147_000_000
+REPO_ID = 2_147_000_001
+BASE_SHA = "0" * 40
+FIXTURES = {
+    "clean": b"def fixture():\n    return 1\n",
+    "finding": b"def fixture(value):\n    assert value\n",
+}
+
+
+def fixture_snapshot(fixture: str) -> BanditSnapshot:
+    data = FIXTURES[fixture]
+    # Synthetic revision labels only. No Git checkout or user-supplied source.
+    return BanditSnapshot.create(REPO_ID, hashlib.sha256(data).hexdigest()[:40], {"fixture.py": data})
+
+
+@lru_cache(maxsize=1)
+def _sessions(database_url: str) -> sessionmaker:
+    return sessionmaker(bind=create_application_engine(database_url))
+
+
+def pilot_sessions() -> sessionmaker:
+    database_url = os.environ.get("HOSTED_PILOT_DATABASE_URL")
+    if os.environ.get("HOSTED_PILOT_ENABLED") != "1" or not database_url:
+        raise RuntimeError("Synthetic pilot is disabled or missing its dedicated database.")
+    return _sessions(database_url)
+
+
+def publish_event(event_id: UUID) -> str | None:
+    from vercel.queue import send
+
+    async def send_event():
+        try:
+            async with asyncio.timeout(8):
+                return await send(
+                    TOPIC, {"version": 1, "event_id": str(event_id)},
+                    idempotency_key=str(event_id), retention=timedelta(minutes=30),
+                )
+        except Exception as exc:
+            if getattr(exc, "status_code", None) in {400, 401, 403, 404, 413, 422}:
+                raise dispatch.PublishRejected() from None
+            raise RuntimeError("Queue publication was not confirmed.") from None
+
+    return asyncio.run(send_event())
+
+
+async def consume(sessions: sessionmaker, event_id: UUID, *, snapshot_id: str, scanner=vercel_bandit.scan):
+    job = await asyncio.to_thread(dispatch.claim, sessions, event_id, installation_id=INSTALLATION_ID)
+    if job is None:
+        return
+    snapshots = [fixture_snapshot(key) for key in FIXTURES]
+    snapshot = next((item for item in snapshots if item.head_sha == job.head_sha), None)
+    if (
+        snapshot is None or job.installation_id != INSTALLATION_ID
+        or job.repo_id != REPO_ID or job.base_sha != BASE_SHA
+    ):
+        await asyncio.to_thread(dispatch.finish, sessions, job, evidence=None)
+        return
+    name = vercel_bandit.guest_name(event_id)
+    if not await asyncio.to_thread(dispatch.remember_sandbox, sessions, job, name):
+        return
+    status = "complete"
+    try:
+        findings = await scanner(snapshot, event_id=event_id, snapshot_id=snapshot_id)
+    except ScannerOutputError as exc:
+        if not exc.partial_findings:
+            await asyncio.to_thread(dispatch.finish, sessions, job, evidence=None)
+            return
+        status, findings = "partial", exc.partial_findings
+    except ScannerExecutionError:
+        await asyncio.to_thread(dispatch.finish, sessions, job, evidence=None)
+        return
+    except Exception:
+        # Preserve the lease and guest identity for bounded redrive on transient errors.
+        raise RuntimeError("Synthetic scanner execution was interrupted.") from None
+    else:
+        await asyncio.to_thread(dispatch.mark_sandbox_destroyed, sessions, event_id, name)
+    evidence = json.dumps({
+        "version": SCHEMA_VERSION, "status": status, "manifest_sha256": snapshot.digest,
+        "scanner": "bandit", "scanner_version": "1.8.2", "snapshot_id": snapshot_id,
+        "head_sha": job.head_sha, "base_sha": job.base_sha,
+        "findings": [item.to_prompt_dict() for item in findings],
+    })
+    await asyncio.to_thread(dispatch.finish, sessions, job, evidence=evidence)
+
+
+async def cleanup(sessions: sessionmaker) -> int:
+    cleaned = 0
+    for event_id, name in await asyncio.to_thread(dispatch.abandoned_sandboxes, sessions):
+        try:
+            await vercel_bandit.destroy_guest(event_id, name)
+        except Exception:
+            # Keep the durable identity for another operator reconciliation.
+            continue
+        await asyncio.to_thread(dispatch.mark_sandbox_destroyed, sessions, event_id, name)
+        cleaned += 1
+    return cleaned

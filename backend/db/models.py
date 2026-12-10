@@ -56,6 +56,9 @@ class Review(Base):
     executor: Mapped[str] = mapped_column(String(16), default="local", server_default="local")
     repo_id: Mapped[int | None] = mapped_column(BigInteger)
     request_key: Mapped[str | None] = mapped_column(String(128))
+    dispatch_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    execution_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    hosted_evidence: Mapped[str | None] = mapped_column(Text)
     commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     base_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     base_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -136,11 +139,25 @@ class ReviewOutbox(Base):
     """Durable wake-up event created in the same transaction as a hosted review."""
 
     __tablename__ = "review_outbox"
-    __table_args__ = (Index("ix_review_outbox_review_id", "review_id", unique=True),)
+    __table_args__ = (
+        Index("ix_review_outbox_review_id", "review_id"),
+        UniqueConstraint("review_id", "generation", name="uq_review_outbox_generation"),
+        Index("ix_review_outbox_due", "available_at"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     review_id: Mapped[int] = mapped_column(ForeignKey("reviews.id", ondelete="CASCADE"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    publish_attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    publish_claim: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    publish_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    message_id: Mapped[str | None] = mapped_column(String(255))
+    publish_failure: Mapped[str | None] = mapped_column(String(32))
+    sandbox_name: Mapped[str | None] = mapped_column(String(128))
+    sandbox_cleanup_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Finding(Base):

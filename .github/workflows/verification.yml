@@ -77,6 +77,28 @@ jobs:
           python -m pip check
           python -B -m scripts.verify_http_preview
 
+  pilot-sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Verify locked pilot SDKs without a hosted account
+        run: |
+          python -m venv backend/venv
+          source backend/venv/bin/activate
+          command -v python
+          python -m pip download --disable-pip-version-check --timeout 30 --retries 2 \
+            --only-binary=:all: --require-hashes -r deploy/pilot/requirements.txt -d "$RUNNER_TEMP/pilot-wheels"
+          python -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+            --find-links "$RUNNER_TEMP/pilot-wheels" --require-hashes -r deploy/pilot/requirements.txt
+          python -m pip check
+          python -B -m scripts.verify_pilot_sdk
+
   frontend:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

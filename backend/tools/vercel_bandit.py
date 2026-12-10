@@ -1,0 +1,107 @@
+"""Vercel Sandbox adapter for the closed Bandit fixture pilot."""
+
+import asyncio
+import io
+from datetime import timedelta
+from pathlib import PurePosixPath
+from uuid import UUID
+
+from backend.tools.results import ScannerOutputError
+from backend.tools.sandbox_evidence import BanditSnapshot, MAX_OUTPUT_BYTES, validate_bandit_output
+
+_SCANNER_PYTHON = "/opt/codeguardian-bandit/venv/bin/python"
+_WORKSPACE = "/tmp/codeguardian-fixture"
+_PREFLIGHT = """
+import importlib.metadata
+import os
+import socket
+import sys
+
+for name in os.environ:
+    if name.startswith(("GITHUB_", "GROQ_", "PINECONE_", "NEON_", "VERCEL_OIDC_", "HOSTED_PILOT_")):
+        sys.exit(1)
+    if name in {"DATABASE_URL", "DATABASE_URL_UNPOOLED", "ALEMBIC_URL", "SESSION_SECRET",
+                "TOKEN_ENCRYPTION_KEY", "VERCEL_TOKEN", "OIDC_TOKEN", "PGPASSWORD"}:
+        sys.exit(1)
+if importlib.metadata.version("bandit") != "1.8.2":
+    sys.exit(1)
+try:
+    socket.getaddrinfo("example.com", 443)
+except OSError:
+    pass
+else:
+    sys.exit(1)
+try:
+    with socket.create_connection(("1.1.1.1", 443), timeout=2):
+        sys.exit(1)
+except OSError:
+    pass
+"""
+
+
+class _Budget:
+    remaining = MAX_OUTPUT_BYTES
+
+
+class _Output(io.BytesIO):
+    def __init__(self, budget, *, retain: bool):
+        super().__init__()
+        self.budget = budget
+        self.retain = retain
+
+    def write(self, data):
+        self.budget.remaining -= len(data)
+        if self.budget.remaining < 0:
+            raise ScannerOutputError("bandit", "Isolated process output exceeded its limit.")
+        return super().write(data) if self.retain else len(data)
+
+
+def guest_name(event_id: UUID) -> str:
+    return f"codeguardian-bandit-{event_id.hex}"
+
+
+async def scan(snapshot: BanditSnapshot, *, event_id: UUID, snapshot_id: str):
+    """Scan static fixture bytes with an operator-approved offline Bandit snapshot."""
+    from vercel import sandbox
+    from vercel.sandbox import NetworkPolicy, SandboxResources, SnapshotSource
+
+    budget = _Budget()
+    stdout, stderr = _Output(budget, retain=True), _Output(budget, retain=False)
+    async with asyncio.timeout(90):
+        async with sandbox.create_sandbox(
+            name=guest_name(event_id), source=SnapshotSource(snapshot_id=snapshot_id),
+            persistent=False, network_policy=NetworkPolicy.deny_all(), env={}, ports=[], mounts={},
+            resources=SandboxResources(vcpus=2, memory=4096),
+            execution_time_limit=timedelta(seconds=60),
+        ) as box:
+            preflight = await box.run_command(
+                _SCANNER_PYTHON, ["-I", "-c", _PREFLIGHT], sudo=False,
+                env={"RES_OPTIONS": "attempts:1 timeout:1"}, kill_after=8, stdout=stderr, stderr=stderr,
+            )
+            if preflight.returncode != 0:
+                raise ScannerOutputError("bandit", "Isolated fixture preflight failed.")
+            await box.fs.mkdir(_WORKSPACE)
+            for path, contents in snapshot.files:
+                destination = f"{_WORKSPACE}/{path}"
+                await box.fs.mkdir(str(PurePosixPath(destination).parent), recursive=True)
+                await box.fs.write_bytes(destination, contents, mode=0o400)
+            result = await box.run_command(
+                _SCANNER_PYTHON, ["-I", "-m", "bandit", "-r", ".", "-f", "json", "-q", "--ignore-nosec"],
+                cwd=_WORKSPACE, sudo=False, env={}, kill_after=20, stdout=stdout, stderr=stderr,
+            )
+    return validate_bandit_output(snapshot, result.returncode, stdout.getvalue())
+
+
+async def destroy_guest(event_id: UUID, name: str) -> None:
+    from vercel import sandbox
+
+    if name != guest_name(event_id):
+        raise ValueError("Sandbox name does not match the durable event.")
+    async with asyncio.timeout(8):
+        try:
+            box = await sandbox.get_sandbox(name=name)
+            await box.destroy()
+        except Exception as exc:
+            # A nonpersistent VM may already be gone by reconciliation time.
+            if getattr(exc, "status_code", None) != 404:
+                raise
