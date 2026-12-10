@@ -197,7 +197,8 @@ class TestApproveAutofixEndpoint:
         )
         assert resp.status_code == 409
 
-    def test_200_on_success(self, client: TestClient):
+    @pytest.mark.parametrize(("remote_sha", "expected"), [("a" * 40, 200), ("b" * 40, 409)])
+    def test_approval_matches_the_remote_proposal(self, client: TestClient, monkeypatch, remote_sha, expected):
         session = _TestSessionLocal()
         review = Review(
             installation_id=TEST_INSTALLATION_ID,
@@ -207,6 +208,7 @@ class TestApproveAutofixEndpoint:
             status="completed",
             autofix_status="pending_approval",
             autofix_branch="codeguardian/autofix/1",
+            autofix_commit_sha="a" * 40,
         )
         session.add(review)
         session.commit()
@@ -214,12 +216,24 @@ class TestApproveAutofixEndpoint:
         review_id = review.id
         session.close()
 
+        from unittest.mock import MagicMock
+
+        github = MagicMock()
+        github.get_repo.return_value.get_branch.return_value.commit.sha = remote_sha
+        github.get_repo.return_value.get_pull.return_value.head.sha = "sha6"
+        monkeypatch.setattr("backend.services.authorization.user_github", lambda user: github)
         resp = client.post(
             f"/reviews/{review_id}/autofix/approve",
             json={"approved_by": "dhyan"},
         )
-        assert resp.status_code == 200
-        assert resp.json()["status"] == "approved"
+        assert resp.status_code == expected
+        with _TestSessionLocal() as db:
+            approved = db.get(Review, review_id)
+            if expected == 200:
+                assert resp.json()["status"] == "approved"
+                assert approved.autofix_approved_by != "dhyan"
+            else:
+                assert approved.autofix_status == "pending_approval"
 
 
 class TestRejectAutofixEndpoint:

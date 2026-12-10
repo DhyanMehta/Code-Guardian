@@ -98,25 +98,46 @@ def accessible_repos(user, installation_id: int):
     return github_pages(user_token(user), f"/user/installations/{installation_id}/repositories", "repositories")
 
 
-def authorized_repo_names(user):
-    names = set()
+def authorized_review_scope(user, *, allow_legacy: bool):
+    """Build repository predicates scoped to the installation that granted access."""
+    from sqlalchemy import and_, false, or_
+    from backend.db.models import Review
+
+    scopes = []
     for link in user.installation_links:
         inst = link.installation
         if inst and not inst.uninstalled_at and not inst.suspended_at:
-            names.update(r["full_name"] for r in accessible_repos(user, inst.id))
-    return names
+            repos = accessible_repos(user, inst.id)
+            ids = Review.repo_id.in_([repo["id"] for repo in repos if type(repo.get("id")) is int])
+            if allow_legacy:
+                ids = or_(ids, and_(
+                    Review.repo_id.is_(None), Review.repo_full_name.in_([repo["full_name"] for repo in repos]),
+                ))
+            scopes.append(and_(Review.installation_id == inst.id, ids))
+    return or_(false(), *scopes)
 
 
-def require_repo(user, installation_id: int, name: str, *, write=False):
+def require_repo(user, installation_id: int, name: str, *, write=False, repo_id: int | None = None):
     link = next((x for x in user.installation_links if x.installation_id == installation_id), None)
     if not link or not link.installation or link.installation.uninstalled_at or link.installation.suspended_at:
         raise HTTPException(403, "Installation is not accessible.")
-    if name not in {r["full_name"] for r in accessible_repos(user, installation_id)}:
+    entries = accessible_repos(user, installation_id)
+    matches = [repo for repo in entries if (
+        repo.get("id") == repo_id if repo_id is not None else repo["full_name"] == name
+    )]
+    if len(matches) != 1:
         raise HTTPException(403, "You do not have access to this repository.")
+    repository = matches[0]
     if write:
-        permissions = github_json(user_token(user), f"/repos/{name}").get("permissions", {})
+        if repository["full_name"] != name:
+            raise HTTPException(403, "Repository name changed. Refresh the repository selection.")
+        details = github_json(user_token(user), f"/repos/{repository['full_name']}")
+        if repo_id is not None and details.get("id") != repo_id:
+            raise HTTPException(403, "Repository identity changed.")
+        permissions = details.get("permissions", {})
         if not (permissions.get("push") or permissions.get("maintain") or permissions.get("admin")):
             raise HTTPException(403, "Repository write permission is required.")
+    return repository
 
 
 def is_manager(token, login, account_login, account_type):

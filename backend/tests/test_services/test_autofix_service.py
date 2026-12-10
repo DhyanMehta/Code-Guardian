@@ -167,18 +167,18 @@ class TestCreateAutofix:
 
 
 class TestApproveAutofix:
-    def test_success(self, db_session):
+    def test_rejects_legacy_proposal_without_commit(self, db_session):
         review = _create_completed_review(db_session)
         review.autofix_status = "pending_approval"
         review.autofix_branch = "codeguardian/autofix/1"
         db_session.commit()
 
-        approve_autofix(db_session, review.id, approved_by="dhyan")
+        with pytest.raises(AutofixError, match="no verifiable recorded commit"):
+            approve_autofix(db_session, review.id, approved_by="dhyan")
 
         db_session.refresh(review)
-        assert review.autofix_status == "approved"
-        assert review.autofix_approved_by == "dhyan"
-        assert review.autofix_approved_at is not None
+        assert review.autofix_status == "pending_approval"
+        assert review.autofix_approved_by is None
 
     def test_raises_on_nonexistent(self, db_session):
         with pytest.raises(AutofixError, match="not found"):

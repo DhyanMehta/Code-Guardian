@@ -756,18 +756,15 @@ class TestMultiCommitPRDiff:
         assert "feature3.py" in diff
         assert "feature4.py" in diff
 
-    def test_multi_commit_pr_fallback_to_base_ref(self, tmp_path):
+    def test_multi_commit_pr_requires_recorded_base(self, tmp_path):
         from backend.services.review_service import _get_changed_files, _get_diff
 
         repo_dir, base_sha, head_sha = self._setup_multi_commit_repo(tmp_path)
 
-        # With base_ref="main" and no base_sha
-        changed = _get_changed_files(repo_dir, base_ref="main")
-        assert sorted(changed) == ["feature1.py", "feature2.py", "feature3.py", "feature4.py"]
-
-        diff = _get_diff(repo_dir, base_ref="main")
-        assert "feature1.py" in diff
-        assert "feature4.py" in diff
+        with pytest.raises(RuntimeError, match="merge base"):
+            _get_changed_files(repo_dir, base_ref="main")
+        with pytest.raises(RuntimeError, match="merge base"):
+            _get_diff(repo_dir, base_ref="main")
 
     def test_fork_pr_diff_and_changed_files(self, tmp_path):
         from backend.services.review_service import _get_changed_files, _get_diff
@@ -783,10 +780,8 @@ class TestMultiCommitPRDiff:
         assert "feature1.py" in fork_diff
         assert "feature4.py" in fork_diff
 
-        # If base_sha is unreachable (simulating unadvertised commit on git host),
-        # merge-base on base_ref="main" must still find all 4 changed files.
-        fallback_changed = _get_changed_files(repo_dir, base_sha="deadbeef" * 5, base_ref="main")
-        assert sorted(fallback_changed) == ["feature1.py", "feature2.py", "feature3.py", "feature4.py"]
+        with pytest.raises(RuntimeError, match="merge base"):
+            _get_changed_files(repo_dir, base_sha="deadbeef" * 5, base_ref="main")
 
     def test_create_review_stores_base_sha_and_base_ref(self, db_session):
         review = create_review(

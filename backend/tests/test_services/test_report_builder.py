@@ -23,7 +23,7 @@ from backend.services.report_builder import (
     _sort_key,
 )
 from backend.services.review_service import _build_summary
-from backend.tools.results import Severity
+from backend.tools.results import RawFinding, Severity
 
 
 @pytest.mark.parametrize(
@@ -82,6 +82,21 @@ def test_coverage_presentation_matches_saved_summary(exceptions, headline, warni
         assert _build_summary(report) == f"{headline} No issues found."
 
 
+def test_untriaged_scanner_evidence_survives_with_original_severity():
+    state = _state_with_all_agents()
+    state["agent_outcomes"]["security"] = AgentOutcome.DEGRADED
+    state["triaged_findings"]["security"] = []
+    state["raw_findings"]["security"].append(state["raw_findings"]["security"][0])
+    report = aggregate(state)
+    rows = [finding for finding in report.findings if finding.agent == "security"]
+    assert len(rows) == 2
+    assert rows[0].severity is Severity.HIGH
+    assert rows[0].evidence["fingerprint"] == "fp1"
+    assert "ai_explanation" not in rows[0].evidence
+    markdown = format_pr_comment(report, 99)
+    assert "Scanner detail" in markdown and "Incomplete coverage" in markdown
+
+
 def _state_with_all_agents() -> ReviewState:
     """A state populated by all four agents with representative findings."""
     return {
@@ -94,7 +109,10 @@ def _state_with_all_agents() -> ReviewState:
         ),
         "diff": "",
         "workspace_path": "/tmp/ws",
-        "raw_findings": {"security": []},
+        "raw_findings": {"security": [
+            RawFinding("semgrep", "sql-injection", "Scanner detail", Severity.HIGH, "src/app.py", 42, "fp1"),
+            RawFinding("bandit", "B105", "Scanner detail", Severity.MEDIUM, "src/auth.py", 18, "fp2"),
+        ]},
         "triaged_findings": {
             "security": [
                 TriagedFinding(

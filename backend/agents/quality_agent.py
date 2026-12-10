@@ -539,7 +539,7 @@ class QualityAgent:
         if self._llm is not None:
             return self._llm
         try:
-            self._llm = LLMClient()
+            self._llm = LLMClient(repository_input=True)
         except LLMConfigError as exc:
             logger.warning("LLM not configured; skipping optional quality enrichment: %s", exc)
             return None

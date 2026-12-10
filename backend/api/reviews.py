@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session, selectinload
 
 from backend.agents.state import AgentOutcome
@@ -35,7 +35,7 @@ from backend.services.report_builder import (
     format_scanner_info,
 )
 from backend.tools.results import Severity
-from backend.services.authorization import authorized_repo_names, require_repo
+from backend.services.authorization import authorized_review_scope, require_repo
 
 router = APIRouter(prefix="/reviews", tags=["reviews"])
 
@@ -149,6 +149,7 @@ def _autofix_payload(review: Review) -> dict[str, Any]:
 
 @router.get("")
 def list_reviews(
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     limit: int = Query(50, ge=1, le=200),
@@ -168,7 +169,7 @@ def list_reviews(
     ]
 
     query = db.query(Review).filter(Review.installation_id.in_(allowed_inst_ids))
-    query = query.filter(Review.repo_full_name.in_(authorized_repo_names(current_user)))
+    query = query.filter(authorized_review_scope(current_user, allow_legacy=not request.app.state.http_preview))
     if repo:
         query = query.filter(Review.repo_full_name == repo)
     if installation_id is not None:
@@ -225,6 +226,7 @@ def list_reviews(
 
 @router.get("/{review_id}")
 def get_review(
+    request: Request,
     review_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -248,13 +250,13 @@ def get_review(
         for link in current_user.installation_links 
         if link.installation and not link.installation.uninstalled_at
     ]
-    if review.installation_id not in allowed_inst_ids:
+    if review.installation_id not in allowed_inst_ids or (review.repo_id is None and request.app.state.http_preview):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this review.",
         )
 
-    require_repo(current_user, review.installation_id, review.repo_full_name)
+    require_repo(current_user, review.installation_id, review.repo_full_name, repo_id=review.repo_id)
     ranked = _rank_findings(review.findings)
 
     findings_by_agent: dict[str, list[dict]] = {}
@@ -324,6 +326,7 @@ def _rank_findings(findings: list[Finding]) -> list[tuple[Finding, int]]:
 
 @router.get("/{review_id}/report")
 def get_review_report(
+    request: Request,
     review_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -349,12 +352,13 @@ def get_review_report(
         for link in current_user.installation_links
         if link.installation and not link.installation.uninstalled_at
     ]
-    if review.installation_id not in allowed_inst_ids:
+    if review.installation_id not in allowed_inst_ids or (review.repo_id is None and request.app.state.http_preview):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this review.",
         )
 
+    require_repo(current_user, review.installation_id, review.repo_full_name, repo_id=review.repo_id)
     if review.status not in ("completed", "failed"):
         # "still in" is only true while the review can still progress. A skipped
         # review is terminal and will never produce a report, and telling a caller
@@ -368,7 +372,6 @@ def get_review_report(
             detail = f"Review {review_id} is still in '{review.status}' state."
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
-    require_repo(current_user, review.installation_id, review.repo_full_name)
     if review.report_markdown:
         return {"review_id": review.id, "markdown": review.report_markdown}
     report = aggregate_from_records(review.findings)

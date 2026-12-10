@@ -21,6 +21,7 @@ import time
 import re
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 import openai
 from groq import Groq
@@ -40,6 +41,15 @@ from backend.config import get_settings
 from backend.tools.llm_metrics import measure, provider_wait
 
 logger = logging.getLogger(__name__)
+source_installation: ContextVar[int | None] = ContextVar("source_installation", default=None)
+_MAX_PROMPT_BYTES = 64 * 1024
+_MAX_OUTPUT_TOKENS = 4096
+_SENSITIVE_CONTENT = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16})\b|"
+    r"(?i:\b(?:api[_-]?key|access[_-]?token|password|secret)\s*[\x22\x27]?\s*[:=]\s*"
+    r"[\x22\x27][^\x22\x27\r\n]{12,}[\x22\x27])"
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -47,6 +57,10 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 class LLMError(Exception):
     """Base class for LLM client failures."""
+
+
+class LLMSourcePolicyError(LLMError):
+    """The repository prompt is not approved for outbound processing."""
 
 
 class LLMBudgetError(LLMError):
@@ -403,8 +417,10 @@ class LLMClient:
         backoff_base: float = 0.5,
         api_key: str | None = None,
         client: Groq | openai.OpenAI | None = None,
+        repository_input: bool = False,
     ) -> None:
         settings = get_settings()
+        self.repository_input = repository_input
         self.provider = settings.llm_provider.lower()
         if self.provider not in {"groq", "gemini"}:
             raise LLMConfigError("Unsupported LLM provider.")
@@ -425,7 +441,7 @@ class LLMClient:
         else:
             # A redirect would otherwise cause an extra HTTP send inside the SDK.
             transport_options = {}
-            if settings.review_provider_request_limit is not None:
+            if repository_input or settings.review_provider_request_limit is not None:
                 transport_class = openai.DefaultHttpxClient if self.provider == "gemini" else DefaultHttpxClient
                 transport_options["http_client"] = transport_class(follow_redirects=False)
             if self.provider == "gemini":
@@ -481,6 +497,17 @@ class LLMClient:
                 "Do not include markdown formatting like ```json or any prefix/suffix text."
             )
 
+        output_tokens = max_tokens if max_tokens is not None else _MAX_OUTPUT_TOKENS
+        if not 1 <= output_tokens <= _MAX_OUTPUT_TOKENS:
+            raise LLMBudgetError("Requested provider output exceeds the permitted token range.")
+        if len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8")) > _MAX_PROMPT_BYTES:
+            raise LLMBudgetError("Provider prompt exceeds the configured byte limit.")
+        if self.repository_input:
+            if not get_settings().llm_repository_source_allowed(source_installation.get()):
+                raise LLMSourcePolicyError("Repository prompt processing is disabled for this installation.")
+            if _SENSITIVE_CONTENT.search(system_prompt) or _SENSITIVE_CONTENT.search(user_prompt):
+                raise LLMSourcePolicyError("Repository prompt may contain credentials.")
+
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -490,7 +517,7 @@ class LLMClient:
             "model": self.model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens if max_tokens is not None else 4096,
+            "max_tokens": output_tokens,
         }
         if json_mode:
             create_kwargs["response_format"] = {"type": "json_object"}
@@ -524,7 +551,6 @@ class LLMClient:
         if limiter is None:
             limiter = _get_token_limiter()
 
-        last_transient: Exception | None = None
         cumulative_rate_limit_wait: float = 0.0
         for attempt in range(self.max_retries + 1):
             try:
@@ -579,18 +605,22 @@ class LLMClient:
                             continue
 
                         # If not an empty generation, or retries exhausted, raise it up
-                        raise LLMResponseError("Provider request rejected as invalid or returned invalid JSON.") from exc
+                        raise LLMResponseError("Provider request rejected as invalid or returned invalid JSON.") from None
 
                 actual_tokens = self._extract_total_tokens(response)
                 if actual_tokens is not None:
                     measure('responses_with_usage')
                     measure('reported_total_tokens', actual_tokens)
                     limiter.reconcile(reservation_ts, estimated_tokens, actual_tokens)
-                return self._extract_content(response)
-            except (AuthenticationError, PermissionDeniedError, openai.AuthenticationError, openai.PermissionDeniedError) as exc:
-                raise LLMAuthError(f"authentication failed: {exc}") from exc
+                content = self._extract_content(response)
+                if len(content.encode("utf-8")) > _MAX_PROMPT_BYTES or (
+                    self.repository_input and _SENSITIVE_CONTENT.search(content)
+                ):
+                    raise LLMResponseError("Provider response failed output policy.")
+                return content
+            except (AuthenticationError, PermissionDeniedError, openai.AuthenticationError, openai.PermissionDeniedError):
+                raise LLMAuthError("Provider authentication failed.") from None
             except _TRANSIENT as exc:
-                last_transient = exc
                 if attempt < self.max_retries:
                     delay = self.backoff_base * (2**attempt)
 
@@ -611,8 +641,8 @@ class LLMClient:
                         remaining_wait = MAX_RATE_LIMIT_WAIT - cumulative_rate_limit_wait
                         if remaining_wait <= 0:
                             raise LLMRateLimitError(
-                                f"rate limit wait cap ({MAX_RATE_LIMIT_WAIT}s) exceeded: {exc}"
-                            ) from exc
+                                f"Rate limit wait cap ({MAX_RATE_LIMIT_WAIT}s) exceeded."
+                            ) from None
                         delay = min(delay, remaining_wait)
                         cumulative_rate_limit_wait += delay
                     else:
@@ -622,7 +652,7 @@ class LLMClient:
                         "LLM transient error (attempt %d/%d): %s; retrying in %.2fs",
                         attempt + 1,
                         self.max_retries + 1,
-                        exc,
+                        type(exc).__name__,
                         delay,
                     )
                     category = "cooldown" if isinstance(exc, (RateLimitError, openai.RateLimitError)) else "retry"
@@ -633,16 +663,16 @@ class LLMClient:
                 # Retries exhausted.
                 if isinstance(exc, (RateLimitError, openai.RateLimitError)):
                     raise LLMRateLimitError(
-                        f"rate limited after {self.max_retries + 1} attempts: {exc}"
-                    ) from exc
+                        f"Rate limited after {self.max_retries + 1} attempts."
+                    ) from None
                 raise LLMServiceError(
-                    f"transient error after {self.max_retries + 1} attempts: {exc}"
-                ) from exc
-            except (APIError, openai.APIError) as exc:  # any other API error
-                raise LLMError(f"LLM provider error: {exc}") from exc
+                    f"Transient error after {self.max_retries + 1} attempts."
+                ) from None
+            except (APIError, openai.APIError):
+                raise LLMError("LLM provider error.") from None
 
         # Unreachable, but keeps the type checker satisfied.
-        raise LLMServiceError(f"exhausted retries: {last_transient}")
+        raise LLMServiceError("Provider retries exhausted.")
 
     @staticmethod
     def _extract_total_tokens(response: object) -> int | None:
@@ -663,10 +693,8 @@ class LLMClient:
         try:
             choices = response.choices  # type: ignore[attr-defined]
             content = choices[0].message.content
-        except (AttributeError, IndexError, TypeError) as exc:
-            raise LLMResponseError(
-                f"malformed response structure: {exc}"
-            ) from exc
+        except (AttributeError, IndexError, TypeError):
+            raise LLMResponseError("Malformed provider response structure.") from None
 
         if not content or not str(content).strip():
             raise LLMResponseError("provider returned an empty completion")

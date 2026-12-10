@@ -28,6 +28,22 @@ def _setup_auth(client):
     client.cookies.set("session_jwt", make_auth_cookies()["session_jwt"])
 
 
+def test_reused_repository_name_cannot_grant_review_or_report_access(client, monkeypatch):
+    with _TestSessionLocal.begin() as db:
+        review = Review(
+            installation_id=TEST_INSTALLATION_ID, repo_id=88,
+            repo_full_name="owner/repo", pr_number=1, status="running",
+        )
+        db.add(review)
+        db.flush()
+        review_id = review.id
+    monkeypatch.setattr("backend.services.authorization.accessible_repos", lambda *_: [
+        {"id": 89, "full_name": "owner/repo"},
+    ])
+    assert client.get(f"/reviews/{review_id}").status_code == 403
+    assert client.get(f"/reviews/{review_id}/report").status_code == 403
+
+
 @pytest.fixture()
 def seeded():
     """Two reviews: one with all agents OK, one where Quality could not run."""

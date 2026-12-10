@@ -219,6 +219,7 @@ class ReviewState(TypedDict, total=False):
     diff: str
     workspace_path: str
     installation_id: int | None
+    scope_exclusions: list[str]
     standards_version: str | None
 
     # Per-agent results, keyed by agent name — merged via _merge_dicts reducer.

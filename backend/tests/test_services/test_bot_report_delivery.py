@@ -93,7 +93,7 @@ def test_both_review_origins_publish_as_installation_bot(publication, manual):
     p.user_client.assert_not_called()
     p.legacy_client.assert_not_called()
     if manual:
-        p.authorize.assert_called_once_with(p.user, p.inst.id, "owner/repo", write=True)
+        p.authorize.assert_called_once_with(p.user, p.inst.id, "owner/repo", write=True, repo_id=None)
     else:
         p.authorize.assert_not_called()
 

@@ -64,7 +64,9 @@ def create_app(*, http_preview: bool = False) -> FastAPI:
             return JSONResponse({"detail": "The HTTP preview requires secure cookies."}, status_code=503)
         if request.method in PREVIEW_WRITE_METHODS and request.url.path != "/webhooks/github":
             origin = request.headers.get("origin")
-            if (origin and origin not in _cors_origins) or (not origin and request.headers.get("sec-fetch-site") == "cross-site"):
+            if (origin and origin not in _cors_origins) or (
+                not origin and request.headers.get("sec-fetch-site") in {"same-site", "cross-site"}
+            ):
                 return JSONResponse({"detail": "Origin is not allowed."}, status_code=403)
         if http_preview and request.method in PREVIEW_WRITE_METHODS:
             if (request.method, request.url.path) not in PREVIEW_ALLOWED_WRITES:

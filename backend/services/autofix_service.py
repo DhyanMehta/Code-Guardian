@@ -216,15 +216,39 @@ def approve_autofix(
             "Only 'pending_approval' reviews can be approved."
         )
 
-    if user and review.autofix_commit_sha:
-        from backend.services.authorization import user_github
-        try:
-            actual = user_github(user).get_repo(review.repo_full_name).get_branch(review.autofix_branch).commit.sha
-        except Exception as exc:
-            raise AutofixError("Could not verify the auto-fix branch before approval.") from exc
-        if actual != review.autofix_commit_sha:
-            raise AutofixError("Auto-fix branch changed; the recorded commit cannot be approved.")
-    claimed = db.execute(update(Review).where(Review.id == review_id, Review.autofix_status == "pending_approval").values(autofix_status="approved", autofix_approved_by=approved_by, autofix_approved_at=datetime.now(timezone.utc)))
+    import re
+
+    proposal_sha, branch, head_sha = review.autofix_commit_sha, review.autofix_branch, review.commit_sha
+    if not proposal_sha or not re.fullmatch(r"[0-9a-f]{40}", proposal_sha) or not branch:
+        raise AutofixError("The proposal has no verifiable recorded commit.")
+    if user is None or review.installation_id is None:
+        raise AutofixError("Approval requires an authenticated repository collaborator.")
+
+    from backend.services.authorization import require_repo, user_github
+
+    authorized = require_repo(user, review.installation_id, review.repo_full_name, write=True, repo_id=review.repo_id)
+    try:
+        repository = user_github(user).get_repo(authorized["full_name"])
+        if review.repo_id is not None and repository.id != review.repo_id:
+            raise AutofixError("The repository identity changed.")
+        actual = repository.get_branch(branch).commit.sha
+        current_head = repository.get_pull(review.pr_number).head.sha
+    except AutofixError:
+        raise
+    except Exception:
+        raise AutofixError("Could not verify the auto-fix branch before approval.") from None
+    if actual != proposal_sha:
+        raise AutofixError("Auto-fix branch changed; the recorded commit cannot be approved.")
+    if current_head != head_sha:
+        raise AutofixError("The pull request changed; run a new review before approval.")
+    claimed = db.execute(update(Review).where(
+        Review.id == review_id, Review.autofix_status == "pending_approval",
+        Review.autofix_commit_sha == proposal_sha, Review.autofix_branch == branch,
+        Review.commit_sha == head_sha,
+    ).values(
+        autofix_status="approved", autofix_approved_by=user.github_login,
+        autofix_approved_at=datetime.now(timezone.utc),
+    ))
     if not claimed.rowcount:
         db.rollback()
         raise AutofixError("Auto-fix decision was already recorded.")

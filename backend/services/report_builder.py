@@ -219,25 +219,36 @@ def _aggregate_security(
     outcome = _agent_outcome(state, agent_name)
 
     triaged = state.get("triaged_findings", {}).get(agent_name, [])
+    enrichments = {item.fingerprint: item for item in triaged}
+    observations = {item.fingerprint: item for item in state.get("raw_findings", {}).get(agent_name, [])}
     scanner_statuses = state.get("scanner_statuses", {}).get(agent_name, [])
 
     statuses.append(AgentStatus(
         name=agent_name,
         outcome=outcome,
-        finding_count=len(triaged),
+        finding_count=len(observations),
         error_message=_first_note(notes) if outcome is not AgentOutcome.OK else None,
         scanner_info=format_scanner_info(scanner_statuses),
     ))
 
-    for tf in triaged:
+    for fingerprint, observation in observations.items():
+        enrichment = enrichments.get(fingerprint)
+        evidence = {
+            "kind": "scanner", "scanner": observation.scanner, "rule_id": observation.rule_id,
+            "fingerprint": fingerprint, "original_severity": observation.severity.value,
+        }
+        if enrichment:
+            evidence["ai_severity"] = enrichment.triaged_severity.value
+            evidence["ai_explanation"] = enrichment.explanation
         findings.append(UnifiedFinding(
             agent=agent_name,
-            severity=tf.triaged_severity if isinstance(tf.triaged_severity, Severity) else Severity.normalize(str(tf.triaged_severity)),
-            title=tf.rule_id,
-            detail=tf.explanation,
-            file_path=tf.file_path,
-            line=tf.line,
-            category=tf.rule_id,
+            severity=observation.severity,
+            title=observation.rule_id,
+            detail=f"{observation.scanner}: {observation.message}",
+            file_path=observation.file_path,
+            line=observation.line,
+            category=observation.rule_id,
+            evidence=evidence,
         ))
 
 
@@ -472,7 +483,10 @@ def format_pr_comment(
             lines.append("|---|-------|------|---------|")
             for f in group:
                 loc = _format_location(f)
-                detail = html.escape(f"{f.title}: {f.detail}").replace("|", "\\|").replace("\n", "<br>").replace("\r", "")
+                description = f"{f.title}: {f.detail}"
+                if (f.evidence or {}).get("ai_explanation"):
+                    description += f"\nAI triage ({f.evidence['ai_severity']}): {f.evidence['ai_explanation']}"
+                detail = html.escape(description).replace("|", "\\|").replace("\n", "<br>").replace("\r", "")
                 lines.append(f"| {idx} | {f.agent.replace('_', ' ').title()} | {loc.replace('|', '&#124;')} | {detail} |")
                 idx += 1
             lines.append("")

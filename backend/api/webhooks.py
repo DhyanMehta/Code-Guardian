@@ -313,6 +313,7 @@ async def github_webhook(
 
     pr = event.get("pull_request") or {}
     repo_full_name = repository.get("full_name", "")
+    repo_id = repository.get("id")
     pr_number = pr.get("number", 0)
     head_sha = head.get("sha", "")
     base_sha = base.get("sha", "")
@@ -357,6 +358,7 @@ async def github_webhook(
     review = create_review(
         db,
         repo_full_name=repo_full_name,
+        repo_id=repo_id if type(repo_id) is int and repo_id > 0 else None,
         pr_number=pr_number,
         head_sha=head_sha,
         base_sha=base_sha,

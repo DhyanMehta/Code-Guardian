@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -89,6 +90,10 @@ def _checkout_pr(
         raise WorkspaceError(
             "repo_full_name, head_sha, and github_token are all required."
         )
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha) or (
+        base_sha is not None and not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+    ):
+        raise WorkspaceError("The review requires recorded commit SHAs.")
 
     clone_url = f"https://github.com/{repo_full_name}.git"
     tmp_dir = tempfile.mkdtemp(prefix="codeguardian_")
@@ -138,7 +143,7 @@ def _checkout_pr(
             )
 
         _run_git(
-            ["git", "checkout", head_sha],
+            ["git", "checkout", "--detach", head_sha],
             timeout=timeout,
             cwd=tmp_dir,
             context="checkout SHA",

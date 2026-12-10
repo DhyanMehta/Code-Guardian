@@ -67,7 +67,7 @@ def compute_trends(
     since: datetime | None = None,
     days: int | None = None,
     installation_ids: list[int] | None = None,
-    repo_names: set[str] | None = None,
+    review_scope=None,
 ) -> dict[str, Any]:
     """Build the trends payload.
 
@@ -91,8 +91,8 @@ def compute_trends(
         since = datetime.now(timezone.utc) - timedelta(days=max(1, days))
 
     query = db.query(Review)
-    if repo_names is not None:
-        query = query.filter(Review.repo_full_name.in_(repo_names))
+    if review_scope is not None:
+        query = query.filter(review_scope)
     if installation_ids is not None:
         query = query.filter(Review.installation_id.in_(installation_ids))
     if repo:

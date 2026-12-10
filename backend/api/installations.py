@@ -221,11 +221,11 @@ def trigger_review(
 ) -> dict[str, Any]:
     """Manually trigger a CodeGuardian review for a specific pull request."""
     _verify_user_installation_access(current_user, installation_id, db)
-    require_repo(current_user, installation_id, f"{owner}/{repo}", write=True)
+    authorized_repository = require_repo(current_user, installation_id, f"{owner}/{repo}", write=True)
 
     try:
         gh = user_github(current_user)
-        gh_repo = gh.get_repo(f"{owner}/{repo}")
+        gh_repo = gh.get_repo(authorized_repository["id"])
         pr = gh_repo.get_pull(number)
         head_sha = pr.head.sha
         base_sha = pr.base.sha if pr.base else None
@@ -252,6 +252,7 @@ def trigger_review(
     review = create_review(
         db,
         repo_full_name=f"{owner}/{repo}",
+        repo_id=authorized_repository["id"],
         pr_number=number,
         head_sha=head_sha,
         base_sha=base_sha,

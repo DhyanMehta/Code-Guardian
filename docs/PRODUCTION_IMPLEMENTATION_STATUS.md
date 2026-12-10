@@ -1,5 +1,58 @@
 # Production implementation status
 
+## Phase 3 — Application correctness, privacy and authorization (PARTIAL)
+
+Runtime Gitleaks commit `356249ff7c93f4c478b64d4a6adf597aeedc5642`.
+
+- **Scanner evidence, T4.** Security aggregation starts from deterministic
+  scanner observations. It deduplicates matching fingerprints while preserving
+  independent scanner evidence. PostgreSQL and the dashboard use the existing
+  evidence fields for scanner identity, rule ID, fingerprint and original
+  severity. AI severity and explanations appear separately when available.
+- **PR scope, T4.** A detached checkout requires a full recorded head SHA.
+  Diff construction requires the recorded base SHA and a reachable merge base.
+  An empty PR diff does not run a workspace scan. Invalid scope and paths with
+  no analyzable lines are surfaced as coverage gaps. Diff parsing accepts at
+  most 500 changed paths and 4 MiB of Git output. Repository-wide scanner
+  resource limits, full rename and unusual-filename acceptance, and a
+  persisted merge-base audit field remain open.
+- **Gitleaks, T2.** The runtime and Linux container use version 8.30.1 and
+  the supported `dir` command. The container build checks the release archive
+  hash. The scanner uses explicit rules, full redaction, a private temporary
+  directory and bounded report reads. Invalid or missing evidence is a failure.
+  Safe entries survive a partial scanner error. Real native clean and
+  synthetic-finding cases passed. The Docker fallback was not exercised.
+  A fresh all-refs scan reported six redacted matches, including the four
+  tracked fixture matches. Provenance remains a private release check.
+- **Provider privacy, T3.** Repository-derived prompts are blocked by default.
+  `LLM_SOURCE_INSTALLATIONS` explicitly lists permitted installations.
+  `LLM_ALLOW_LOCAL_SOURCE` enables standalone local use. Opted-in prompts
+  are screened for recognized credential forms and bounded before the first
+  request and every retry. Provider exception bodies are omitted from logs
+  and errors. This screening does not establish that an opted-in repository
+  is free of sensitive material. No real provider calls were made.
+- **Tenant access and auto-fix, T5.** Review lists and metrics use exact
+  installation-scoped repository access. Known IDs protect against transferred
+  and reused names. The HTTP preview excludes historical rows without a
+  repository ID. The local app preserves installation-scoped historical
+  name access pending a verified identity backfill. Approval requires an
+  authenticated collaborator, live permission, the recorded proposal SHA,
+  and the current reviewed PR head. The update is conditional on the original
+  proposal still being pending. There is no merge.
+- No migration was added. Alembic head remains `e2a63d91ca44`. Phase 2's
+  hosted isolation, quota and recovery gates remain open, as does the release
+  secret gate. The public review intake remains disabled. Phase 4 awaits the
+  remaining Phase 3 local acceptance work.
+- Verification on Windows Python 3.11.9 used disposable UTF-8 PostgreSQL 18
+  with the database and real-scanner opt-ins enabled.
+  `python -B -m pytest backend/tests -p no:cacheprovider --tb=short`
+  passed 641 tests with zero skips and four collection warnings.
+  `npm.cmd test --prefix frontend` passed 276 tests and
+  `npm.cmd run build --prefix frontend` passed. The current
+  `scripts.verify_http_preview` smoke test passed on Linux Python 3.12.3
+  using the previously installed hash-locked HTTP wheel set. All nine CI
+  shell blocks passed Bash syntax checks. Hosted cost was $0.
+
 ## Phase 2 — Secure and durable review execution (PARTIAL)
 
 Local scanner contract commit `c368e250d197e7942f14542b174d51ab2ee57d42`.

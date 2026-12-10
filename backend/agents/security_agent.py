@@ -91,17 +91,23 @@ class SecurityAgent:
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
-    def run(self, workspace_path: str, diff: str = "") -> SecurityAgentResult:
+    def run(self, workspace_path: str, diff: str | None = None) -> SecurityAgentResult:
         """Scan ``workspace_path`` and return a triaged, typed result.
 
         Args:
             workspace_path: Root of the PR checkout, handed to every scanner as-is.
-            diff: Unified diff for the PR. When supplied, raw findings are narrowed
-                to the diff's hunks so only issues this PR actually touched are
-                reported. When empty, no narrowing is applied.
+            diff: Unified PR diff. An empty diff has no changed lines.
+                None is reserved for explicit standalone workspace scans.
         """
         result = SecurityAgentResult()
-        hunks_by_file = self._parse_scope(diff)
+        try:
+            hunks_by_file = self._parse_scope(diff)
+        except ValueError:
+            result.mark_degraded("The PR diff could not be parsed; security scan scope is unavailable.")
+            return result
+        if hunks_by_file == {}:
+            result.notes.append("No analyzable changed lines in the PR diff.")
+            return result
 
         # 1. Run every scanner, tolerating individual failures.
         for scanner, runner in self._runners.items():
@@ -157,7 +163,12 @@ class SecurityAgent:
             return result
 
         # 5. Triage the raw findings with the LLM (never fail the review on error).
-        self._triage(result)
+        try:
+            self._triage(result)
+        except Exception as exc:
+            logger.warning("Security enrichment stopped (%s).", type(exc).__name__)
+            result.mark_degraded("Security enrichment stopped before completion.")
+            result.notes.append(self._untriaged_note(result))
         return result
 
     # ------------------------------------------------------------------ #
@@ -191,26 +202,15 @@ class SecurityAgent:
     # Diff scoping
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _parse_scope(diff: str) -> dict[str, list[tuple[int, int]]] | None:
-        """Parse ``diff`` into per-file hunk ranges, or ``None`` for no scoping.
-
-        ``None`` means "report everything the scanners found". That is deliberate for
-        a missing or unparseable diff: an empty scope would silently suppress every
-        finding, whereas an unscoped result is noisy but never hides a real issue.
-        """
-        if not diff.strip():
-            logger.warning(
-                "No diff supplied to the Security Agent; findings will not be "
-                "narrowed to the PR and may include pre-existing repository issues."
-            )
+    def _parse_scope(diff: str | None) -> dict[str, list[tuple[int, int]]] | None:
+        """Return changed lines, with None reserved for workspace scans."""
+        if diff is None:
             return None
-
+        if not diff:
+            return {}
         hunks = parse_diff_hunks(diff)
-        if not hunks:
-            logger.warning(
-                "Diff supplied but no hunks could be parsed; skipping diff scoping."
-            )
-            return None
+        if not any(hunks.values()):
+            raise ValueError("The diff contains no readable changed lines.")
         return hunks
 
     @classmethod
@@ -280,7 +280,7 @@ class SecurityAgent:
         if self._llm is not None:
             return self._llm
         try:
-            self._llm = LLMClient()
+            self._llm = LLMClient(repository_input=True)
         except LLMConfigError as exc:
             logger.warning("LLM not configured; skipping triage: %s", exc)
             return None
@@ -335,7 +335,7 @@ class SecurityAgent:
                 max_tokens=1024,
             )
         except LLMError as exc:
-            logger.warning("LLM triage failed: %s", exc)
+            logger.warning("LLM triage failed (%s).", type(exc).__name__)
             result.mark_degraded(
                 f"LLM triage failed ({type(exc).__name__}); "
                 f"{len(result.raw_findings)} scanner finding(s) left untriaged."
@@ -362,19 +362,18 @@ class SecurityAgent:
         seen = set()
         for item in parsed:
             fingerprint = item.get("fingerprint")
-            raw = by_fingerprint.get(fingerprint) if fingerprint else None
+            raw = by_fingerprint.get(fingerprint) if isinstance(fingerprint, str) else None
             if raw is None:
                 # Hallucinated / unmapped finding: drop it (hard rule).
                 dropped += 1
-                logger.warning(
-                    "Dropping unmapped LLM finding (fingerprint=%r) — not present in "
-                    "raw scanner output.",
-                    fingerprint,
-                )
                 continue
             if fingerprint in seen:
                 continue
-            if Severity.normalize(item.get("triaged_severity")) is Severity.UNKNOWN or not str(item.get("explanation", "")).strip():
+            severity = item.get("triaged_severity")
+            explanation = item.get("explanation")
+            if not isinstance(severity, str) or Severity.normalize(severity) is Severity.UNKNOWN:
+                continue
+            if not isinstance(explanation, str) or not explanation.strip():
                 continue
             seen.add(fingerprint)
             result.triaged_findings.append(
@@ -385,8 +384,8 @@ class SecurityAgent:
                     file_path=raw.file_path,
                     line=raw.line,
                     original_severity=raw.severity,
-                    triaged_severity=Severity.normalize(item.get("triaged_severity")),
-                    explanation=str(item.get("explanation", "")).strip(),
+                    triaged_severity=Severity.normalize(severity),
+                    explanation=explanation.strip(),
                     priority=self._coerce_priority(item.get("priority")),
                 )
             )
@@ -403,21 +402,14 @@ class SecurityAgent:
 
     @staticmethod
     def _untriaged_note(result: SecurityAgentResult) -> str:
-        """Describe the raw findings that exist but are not being reported.
-
-        They stay in ``raw_findings`` as context and are deliberately *not* promoted
-        to reported findings: they never went through triage, so they carry no
-        explanation or reviewed severity. Surfacing them as findings anyway is a
-        separate, larger change (see CONTEXT.md known limitations).
-        """
+        """Explain how deterministic findings are shown when enrichment is missing."""
         count = len(result.raw_findings)
         if not count:
             return "no raw scanner findings to report."
         scanners = sorted({f.scanner for f in result.raw_findings})
         return (
             f"{count} raw scanner finding(s) from {', '.join(scanners)} are available "
-            "as context but are NOT reported as findings because they were never "
-            "triaged. This review does not cover security."
+            "in the report with their original scanner severity."
         )
 
     @staticmethod
@@ -457,6 +449,6 @@ class SecurityAgent:
         return None
 
 
-def run_security_agent(workspace_path: str, diff: str = "") -> SecurityAgentResult:
+def run_security_agent(workspace_path: str, diff: str | None = None) -> SecurityAgentResult:
     """Convenience entry point using default (real) runners + LLM client."""
     return SecurityAgent().run(workspace_path, diff)

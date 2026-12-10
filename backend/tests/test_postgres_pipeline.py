@@ -127,6 +127,33 @@ def test_hosted_review_and_outbox_are_atomic_and_idempotent(pg):
             enqueue_hosted_review(db, **{**request, "head_sha": "c" * 40})
 
 
+def test_repository_access_cannot_cross_installations_or_follow_a_reused_name(pg, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.services import authorization
+
+    _, sessions, _ = pg
+    with sessions.begin() as db:
+        installations = [Installation(id=90 + index, account_login=f"tenant-{index}") for index in range(2)]
+        db.add_all(installations)
+        db.flush()
+        db.add_all([
+            Review(installation_id=90, repo_full_name="owner/reused", repo_id=700, pr_number=1),
+            Review(installation_id=90, repo_full_name="owner/old-name", repo_id=701, pr_number=2),
+            Review(installation_id=90, repo_full_name="owner/reused", pr_number=3),
+            Review(installation_id=91, repo_full_name="owner/moved", repo_id=701, pr_number=4),
+        ])
+        user = SimpleNamespace(installation_links=[
+            SimpleNamespace(installation=installation) for installation in installations
+        ])
+        monkeypatch.setattr(authorization, "accessible_repos", lambda _, install: (
+            [{"id": 701, "full_name": "owner/renamed"}, {"id": 702, "full_name": "owner/reused"}]
+            if install == 90 else []
+        ))
+        query = db.query(Review).filter(authorization.authorized_review_scope(user, allow_legacy=False))
+        assert [row.pr_number for row in query.all()] == [2]
+
+
 def test_local_worker_ignores_hosted_pending_running_and_delivery(pg):
     _, factory, _ = pg
     with factory.begin() as db:
@@ -237,6 +264,9 @@ def test_real_agents_git_rag_and_saved_report(pg, tmp_path, monkeypatch):
     ingest(standards_dir=standards, persist_dir=rag_dir)
 
     class FakeLLM:
+        def __init__(self, *, repository_input):
+            assert repository_input
+
         def complete(self, *, system_prompt, user_prompt, **kwargs):
             if "triaged_severity" in system_prompt:
                 return json.dumps({"findings": [dict(fingerprint=item["fingerprint"], triaged_severity=item["severity"], explanation="Mock explanation of scanner evidence.", priority=1) for item in json.loads(user_prompt)]})

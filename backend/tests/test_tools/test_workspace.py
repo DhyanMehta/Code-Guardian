@@ -228,9 +228,9 @@ class TestCheckoutPrErrorCases:
 
         with workspace.checkout_pr(
             "upstream-owner/repo",
-            "head_sha_abc",
+            "a" * 40,
             "fake-token",
-            base_sha="base_sha_xyz",
+            base_sha="b" * 40,
             base_ref="main",
         ) as ws:
             assert ws.path is not None
@@ -239,10 +239,10 @@ class TestCheckoutPrErrorCases:
         # 1. Clone with depth 1
         assert contexts[0][:3] == ["git", "clone", "--depth=1000"]
         # 2. Fetch head_sha
-        assert contexts[1][:5] == ["git", "fetch", "--depth=1000", "origin", "head_sha_abc"]
+        assert contexts[1][:5] == ["git", "fetch", "--depth=1000", "origin", "a" * 40]
         # 3. Attempt to fetch base_sha
-        assert contexts[2][:5] == ["git", "fetch", "--depth=1000", "origin", "base_sha_xyz"]
+        assert contexts[2][:5] == ["git", "fetch", "--depth=1000", "origin", "b" * 40]
         # 4. Fallback fetch base_ref with depth 50
         assert contexts[3][:5] == ["git", "fetch", "--depth=1000", "origin", "main:refs/remotes/origin/main"]
         # 5. Checkout head_sha
-        assert contexts[4][:3] == ["git", "checkout", "head_sha_abc"]
+        assert contexts[4] == ["git", "checkout", "--detach", "a" * 40]

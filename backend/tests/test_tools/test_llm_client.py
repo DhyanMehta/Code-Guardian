@@ -84,6 +84,29 @@ def test_complete_success() -> None:
     assert create.calls == 1
 
 
+def test_repository_prompts_require_installation_permission_and_screen_credentials(monkeypatch):
+    from backend.config import get_settings
+    from backend.tools.llm_client import LLMSourcePolicyError, source_installation
+
+    create = _FakeCreate([_completion("verified advisory")])
+    client = _make_client(create, repository_input=True)
+    monkeypatch.setattr(get_settings(), "llm_source_installations", "11")
+    denied = source_installation.set(12)
+    try:
+        with pytest.raises(LLMSourcePolicyError, match="disabled"):
+            client.complete(system_prompt="Review", user_prompt="return 1")
+    finally:
+        source_installation.reset(denied)
+    allowed = source_installation.set(11)
+    try:
+        with pytest.raises(LLMSourcePolicyError, match="credentials"):
+            client.complete(system_prompt="Review", user_prompt="password = " + repr("test" * 5))
+        assert create.calls == 0
+        assert client.complete(system_prompt="Review", user_prompt="return 1") == "verified advisory"
+    finally:
+        source_installation.reset(allowed)
+
+
 @pytest.mark.parametrize("error", [
     APIConnectionError(request=_REQ),
     BadRequestError("empty generation", response=_resp(400),

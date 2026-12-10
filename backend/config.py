@@ -65,6 +65,14 @@ class Settings(BaseSettings):
 
     # LLM configuration. Default to Groq.
     llm_provider: str = "groq"
+    # Explicit operator permission to process repository-derived prompts remotely.
+    llm_source_installations: str = ""
+    llm_allow_local_source: bool = False
+
+    def llm_repository_source_allowed(self, installation_id: int | None) -> bool:
+        if installation_id is None:
+            return self.llm_allow_local_source
+        return str(installation_id) in {value.strip() for value in self.llm_source_installations.split(",")}
 
     # Gemini configuration.
     gemini_api_key: str = ""

@@ -12,13 +12,13 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
 from backend.api.auth import get_current_user
 from backend.db.database import get_db
 from backend.db.models import User
-from backend.services.authorization import authorized_repo_names
+from backend.services.authorization import authorized_review_scope
 from backend.services.metrics_service import (
     DEFAULT_LIMIT,
     MAX_LIMIT,
@@ -30,6 +30,7 @@ router = APIRouter(prefix="/metrics", tags=["metrics"])
 
 @router.get("/trends")
 def get_trends(
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     repo: str | None = Query(None, description="Restrict to one owner/name repo."),
@@ -68,5 +69,5 @@ def get_trends(
         since=since,
         days=days,
         installation_ids=scope_ids,
-        repo_names=authorized_repo_names(current_user),
+        review_scope=authorized_review_scope(current_user, allow_legacy=not request.app.state.http_preview),
     )

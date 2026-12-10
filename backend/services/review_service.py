@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import threading
 from time import monotonic
 from datetime import datetime, timedelta, timezone
@@ -63,10 +64,12 @@ def create_review(
     base_ref: str | None = None,
     delivery_id: str | None = None,
     requested_by: int | None = None,
+    repo_id: int | None = None,
 ) -> Review:
     """Create a new Review row in 'pending' state."""
     review = Review(
         repo_full_name=repo_full_name,
+        repo_id=repo_id,
         pr_number=pr_number,
         commit_sha=head_sha,
         base_sha=base_sha,
@@ -173,7 +176,7 @@ def _run_review_body(db, review, *, installation_id=None):
         user = db.get(User, review.requested_by)
         if user is None:
             raise RuntimeError("Requesting user no longer exists.")
-        require_repo(user, installation_id, review.repo_full_name, write=True)
+        require_repo(user, installation_id, review.repo_full_name, write=True, repo_id=review.repo_id)
         github_token = user_token(user)
     if installation_id is not None:
         from backend.tools.github_app import get_installation_token
@@ -247,6 +250,10 @@ def _execute_graph_and_persist(
         base_sha=review.base_sha,
         base_ref=review.base_ref,
     )
+    from backend.agents._diff_utils import parse_diff_hunks
+
+    hunks = parse_diff_hunks(diff)
+    scope_exclusions = [path for path in changed_files if not hunks.get(path)]
 
     logger.info("review=%s phase=diff output changed_files=%r diff_chars=%d standards=%r",
                 review.id, changed_files, len(diff), review.standards_version)
@@ -256,6 +263,7 @@ def _execute_graph_and_persist(
         "diff": diff,
         "workspace_path": workspace_path,
         "installation_id": installation_id,
+        "scope_exclusions": scope_exclusions,
         "standards_version": review.standards_version,
         "raw_findings": {},
         "triaged_findings": {},
@@ -274,9 +282,10 @@ def _execute_graph_and_persist(
     progress("analysis", "started")
     from backend.services.agent_checkpoints import AgentCheckpoints, validation_fingerprint
     settings = get_settings()
-    identity = ["agent-correctness-v5-deterministic-quality-ts5.7.3", validation_fingerprint(), installation_id, review.repo_full_name, review.commit_sha,
+    identity = ["agent-correctness-v6-source-policy", validation_fingerprint(), installation_id, review.repo_full_name, review.commit_sha,
                 review.base_sha, review.standards_version, diff, settings.llm_provider,
-                settings.groq_model, settings.gemini_model, settings.llm_tpm_limit]
+                settings.groq_model, settings.gemini_model, settings.llm_tpm_limit,
+                bool(settings.llm_repository_source_allowed(installation_id))]
     if settings.review_provider_request_limit is not None:
         identity.append(settings.review_provider_request_limit)
     fingerprint = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -447,7 +456,7 @@ def _publication_client(review: Review, installation_id: int | None):
         user = db.get(User, review.requested_by)
         if user is None:
             raise ValueError("Review requester is unavailable.")
-        require_repo(user, stored_id, review.repo_full_name, write=True)
+        require_repo(user, stored_id, review.repo_full_name, write=True, repo_id=review.repo_id)
 
     remote = get_integration().get_repo_installation(*parts)
     if remote.id != stored_id or remote.suspended_at or not remote.app_slug:
@@ -466,7 +475,8 @@ def _post_pr_comment(
     if review.id is None or review.status != "completed" or not comment_md or review.report_markdown != comment_md:
         raise ValueError("A completed review with its saved report is required.")
     gh, bot = _publication_client(review, installation_id)
-    pr = gh.get_repo(review.repo_full_name).get_pull(review.pr_number)
+    repo = gh.get_repo(review.repo_id if review.repo_id is not None else review.repo_full_name)
+    pr = repo.get_pull(review.pr_number)
     marker = f"<!-- codeguardian-review:{review.id} -->"
     body = marker + "\n" + comment_md
     matches = [
@@ -540,30 +550,28 @@ def _run_git_diff(workspace_path: str, args: list[str], what: str) -> str | None
     like a legitimately empty result (see ``RULES.md`` #9).
     """
     import subprocess
+    import tempfile
 
     try:
-        result = subprocess.run(
-            ["git", *args],
-            cwd=workspace_path,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        with tempfile.TemporaryFile() as output:
+            result = subprocess.run(
+                ["git", *args], cwd=workspace_path, stdout=output,
+                stderr=subprocess.DEVNULL, timeout=30,
+            )
+            output.seek(0)
+            data = output.read(4 * 1024 * 1024 + 1)
+            if len(data) > 4 * 1024 * 1024:
+                raise RuntimeError("Git output exceeds the analysis limit.")
+            stdout = data.decode("utf-8")
     except Exception as exc:  # noqa: BLE001 - surfaced below, never silent
-        logger.error("Could not get %s (git %s): %s", what, " ".join(args), exc)
+        logger.error("Could not get %s (%s).", what, type(exc).__name__)
         return None
 
     if result.returncode != 0:
-        logger.error(
-            "Could not get %s: `git %s` exited %d: %s",
-            what,
-            " ".join(args),
-            result.returncode,
-            (result.stderr or "").strip()[:300],
-        )
+        logger.error("Could not get %s: Git exited %d.", what, result.returncode)
         return None
 
-    return result.stdout
+    return stdout
 
 
 def _resolve_base_target(
@@ -573,29 +581,16 @@ def _resolve_base_target(
 ) -> str:
     """Resolve the base commit target to diff HEAD against.
 
-    Prefers base_sha if present and reachable. If base_sha is unreachable but
-    base_ref was provided, attempts to find the merge-base between origin/base_ref
-    and HEAD. If both are absent or unreachable, fail explicitly.
+    Use the recorded base commit. A branch tip can move after admission and
+    cannot establish the scope of an already queued review.
     """
-    if base_sha:
+    if base_sha and re.fullmatch(r"[0-9a-f]{40}", base_sha):
         check = _run_git_diff(workspace_path, ["cat-file", "-t", base_sha], "check base_sha")
         if check and check.strip() == "commit":
             mb = _run_git_diff(workspace_path, ["merge-base", base_sha, "HEAD"], "merge-base")
             if mb and mb.strip():
                 return mb.strip()
 
-    if base_ref:
-        candidates = [f"origin/{base_ref}", base_ref] if not base_ref.startswith("origin/") else [base_ref]
-        for ref_candidate in candidates:
-            mb = _run_git_diff(workspace_path, ["merge-base", ref_candidate, "HEAD"], "merge-base")
-            if mb and mb.strip():
-                return mb.strip()
-
-    logger.warning(
-        "Neither base_sha (%s) nor base_ref (%s) has a resolvable merge base",
-        base_sha,
-        base_ref,
-    )
     raise RuntimeError("Cannot determine the PR merge base; review input is unavailable.")
 
 
@@ -611,7 +606,10 @@ def _get_changed_files(
     )
     if out is None:
         raise RuntimeError("Cannot read PR changed files.")
-    return [f for f in out.split("\0") if f]
+    paths = [f for f in out.split("\0") if f]
+    if len(paths) > 500:
+        raise RuntimeError("PR file count exceeds the analysis limit.")
+    return paths
 
 
 def _get_diff(
@@ -621,9 +619,13 @@ def _get_diff(
 ) -> str:
     """Get unified diff from the workspace."""
     base_target = _resolve_base_target(workspace_path, base_sha, base_ref)
-    out = _run_git_diff(workspace_path, ["-c", "core.quotepath=false", "diff", base_target, "HEAD"], "diff")
+    out = _run_git_diff(workspace_path, [
+        "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", base_target, "HEAD",
+    ], "diff")
     if out is None:
         raise RuntimeError("Cannot read PR diff.")
+    if out and not out.startswith("diff --git "):
+        raise RuntimeError("Git returned an invalid PR diff.")
     return out
 
 

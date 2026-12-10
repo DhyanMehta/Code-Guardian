@@ -12,7 +12,9 @@ export function FindingCard({ finding: f, initiallyOpen, standardsVersion }: {
   finding: Finding; initiallyOpen: boolean; standardsVersion: string | null;
 }) {
   const kind = evidenceText(f, 'kind');
-  const qualifier = kind === 'verified' ? 'Verified rule' : kind === 'advisory' ? 'Advisory' : undefined;
+  const qualifier = kind === 'scanner' ? 'Scanner observation' : kind === 'verified' ? 'Verified rule' : kind === 'advisory' ? 'Advisory' : undefined;
+  const explanation = evidenceText(f, 'ai_explanation');
+  const aiSeverity = evidenceText(f, 'ai_severity');
   const citation = evidenceText(f, 'cited_passage');
   const symbol = evidenceText(f, 'symbol');
   const source = evidenceText(f, 'source_file');
@@ -38,6 +40,10 @@ export function FindingCard({ finding: f, initiallyOpen, standardsVersion }: {
       <div className="space-y-3 border-t border-divider px-3 py-4 text-support text-fg-secondary sm:px-4">
         <a className="control-target control-focus inline-flex items-center rounded text-meta text-link underline" href={`#finding-${f.id}`}>Finding #{f.id}</a>
         <p className="whitespace-pre-wrap">{f.detail || 'No additional detail recorded.'}</p>
+        {kind === 'scanner' && explanation && <div>
+          <h4 className="text-row-title text-fg">AI triage{aiSeverity && ` (${aiSeverity})`}</h4>
+          <p className="whitespace-pre-wrap">{explanation}</p>
+        </div>}
         {f.agent === 'test_gap' && <p className="text-meta text-fg-muted">Static test-reference analysis. Execution coverage is reported separately.</p>}
         {f.agent === 'quality' && <div className="space-y-2">
           <h4 className="text-row-title text-fg">Rule evidence</h4>

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import pytest
 
 from backend.agents.security_agent import SecurityAgent
-from backend.agents.state import PRMetadata
+from backend.agents.state import AgentOutcome, PRMetadata, SecurityAgentResult
 from backend.services.report_builder import aggregate, format_pr_comment
 from backend.tools.llm_client import LLMError
 from backend.tools.results import RawFinding, ScannerOutputError, Severity
@@ -306,8 +307,21 @@ def test_all_findings_out_of_scope_skips_llm_without_failing() -> None:
     assert result.failed_scanners == []
 
 
-def test_missing_diff_disables_scoping() -> None:
-    """No diff means report everything rather than silently suppress everything."""
+@pytest.mark.parametrize(("diff", "outcome"), [
+    ("", AgentOutcome.OK),
+    ("unreadable PR patch", AgentOutcome.DEGRADED),
+    ("diff --git a/file b/file\nBinary files a/file and b/file differ\n", AgentOutcome.DEGRADED),
+])
+def test_empty_or_unavailable_pr_scope_never_falls_back_to_workspace(diff, outcome):
+    def unexpected(_):
+        pytest.fail("No scanner should run without a valid PR scope")
+
+    result = SecurityAgent(semgrep_run=unexpected, bandit_run=unexpected, gitleaks_run=unexpected).run("workspace", diff)
+    assert result.raw_findings == []
+    assert result.outcome is outcome
+
+
+def test_explicit_standalone_scan_reports_workspace_findings() -> None:
     f1 = _finding_at("B101", "anywhere.py", 999)
     agent = _agent(bandit=lambda p: [f1], llm=_FakeLLM("{}"))
 
@@ -420,7 +434,6 @@ def test_no_absolute_path_reaches_the_final_report() -> None:
 # reported zero security findings under a green check.
 # --------------------------------------------------------------------------- #
 
-from backend.agents.state import AgentOutcome, SecurityAgentResult  # noqa: E402
 from backend.tools.llm_client import LLMRateLimitError  # noqa: E402
 
 
@@ -465,7 +478,7 @@ class TestSecurityAgentOutcome:
 
         result = agent.run("workspace")
 
-        # Nothing is reported, because nothing was triaged.
+        # Failed enrichment leaves the deterministic evidence intact.
         assert result.triaged_findings == []
         # But the scanners did succeed, so the raw evidence is retained as context.
         assert len(result.raw_findings) == 7
@@ -475,8 +488,7 @@ class TestSecurityAgentOutcome:
         assert "LLMRateLimitError" in result.failure_reason
         assert "7 scanner finding(s) left untriaged" in result.failure_reason
         note = " ".join(result.notes).lower()
-        assert "not reported as findings" in note
-        assert "does not cover security" in note
+        assert "original scanner severity" in note
 
     def test_unparseable_triage_response_is_degraded(self) -> None:
         raw = _seven_raw_findings()

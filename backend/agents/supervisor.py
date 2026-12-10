@@ -248,6 +248,7 @@ def build_supervisor_graph(progress=None, *, analysis_deadline=None, checkpoints
         def run(state):
             from backend.services.agent_checkpoints import quality_checkpoints
             from backend.tools.llm_metrics import agent_metrics
+            from backend.tools.llm_client import source_installation
             from backend.tools.review_budget import deadline
             from backend.services.agent_coverage import classify, current
             if checkpoints:
@@ -272,6 +273,7 @@ def build_supervisor_graph(progress=None, *, analysis_deadline=None, checkpoints
                 )
                 coverage = classify(pr.changed_files if pr else [], name)
                 coverage_token = current.set(coverage)
+                source_token = source_installation.set(state.get("installation_id"))
                 try:
                     result = node(state)
                     if name == "quality":
@@ -295,7 +297,7 @@ def build_supervisor_graph(progress=None, *, analysis_deadline=None, checkpoints
                     if data_key:
                         coverage.findings = len(result.get(data_key[0], {}).get(name, {}).get(data_key[1], []))
                     else:
-                        coverage.findings = len(result.get("triaged_findings", {}).get(name, []))
+                        coverage.findings = len({f.fingerprint for f in result.get("raw_findings", {}).get(name, [])})
                         statuses = result.get("scanner_statuses", {}).get(name, [])
                         for scanner in statuses:
                             supported = coverage.eligible_files
@@ -309,10 +311,18 @@ def build_supervisor_graph(progress=None, *, analysis_deadline=None, checkpoints
                                                       "eligible_files": supported})
                             if scanner.ok:
                                 coverage.analyzed(supported)
+                    scope_gaps = set(state.get("scope_exclusions", [])) & set(coverage.eligible_files)
+                    if scope_gaps:
+                        coverage.analyzed_files = [path for path in coverage.analyzed_files if path not in scope_gaps]
+                        coverage.excluded_files.extend(
+                            {"path": path, "reason": "No analyzable lines in the recorded PR diff"}
+                            for path in sorted(scope_gaps)
+                        )
                     coverage.finish(result["agent_outcomes"][name])
                     result["agent_coverage"] = {name: asdict(coverage)}
                 finally:
                     current.reset(coverage_token)
+                    source_installation.reset(source_token)
                     quality_checkpoints.reset(checkpoint_token)
                     deadline.reset(token)
             if checkpoints and result["agent_outcomes"][name] == AgentOutcome.OK.value:
