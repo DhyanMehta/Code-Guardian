@@ -6,7 +6,9 @@ import os
 import json
 import subprocess
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -19,7 +21,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.config import get_settings
 from backend.db.models import Installation, Review, ReviewAgentRun, Finding, ReviewOutbox, ReviewProgress
 from backend.services.review_outbox import enqueue_hosted_review
-from backend.services.review_service import create_review, _execute_graph_and_persist
+from backend.services.review_service import create_review, run_review, _execute_graph_and_persist
 from backend import worker
 
 pytestmark = pytest.mark.skipif(os.getenv("CODEGUARDIAN_TEST_POSTGRES") != "1", reason="Enable isolated PostgreSQL integration with CODEGUARDIAN_TEST_POSTGRES=1")
@@ -231,7 +233,8 @@ def test_atomic_report_and_delivery_failure(pg, tmp_path):
 
 
 @pytest.mark.skipif(os.getenv("CODEGUARDIAN_TEST_RUNTIME") != "1", reason="Requires installed scanners")
-def test_real_agents_git_rag_and_saved_report(pg, tmp_path, monkeypatch):
+@pytest.mark.parametrize("standards_backend", ["chroma", "pinecone-mock"])
+def test_real_agents_git_rag_and_saved_report(pg, tmp_path, monkeypatch, request, standards_backend):
     """Real Git/scanners/RAG/graph/DB; LLM responses and GitHub posting are mocked."""
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=tmp_path, text=True, timeout=20).strip()
@@ -252,16 +255,41 @@ def test_real_agents_git_rag_and_saved_report(pg, tmp_path, monkeypatch):
     # Give this integration its own explicitly relevant standards document. The
     # session collection is shared with tests that replace uploaded standards.
     # Retrieval and embeddings remain real, while the fixture is reproducible.
-    from backend.rag.ingest import ingest
-    standards = tmp_path / "fixture_standards"
-    standards.mkdir()
-    (standards / "rules.md").write_text(
+    policy = (
         "# Function rules\n\napp.py defines 1 function(s) and 0 class(es).\n"
         "function evaluate in app.py is 3 lines long\n"
-        "Functions should not exceed 40 lines of logic.\n", encoding="utf-8")
-    rag_dir = str(tmp_path / "fixture_chroma")
-    monkeypatch.setattr(get_settings(), "chroma_persist_dir", rag_dir)
-    ingest(standards_dir=standards, persist_dir=rag_dir)
+        "Functions should not exceed 40 lines of logic.\n"
+    )
+    _, factory, _ = pg
+    reader = installation_id = repo_id = None
+    if standards_backend == "pinecone-mock":
+        from backend.rag.pinecone_store import DIMENSION
+        from backend.tests.test_pinecone_standards import mock_reader
+
+        installation_id, repo_id = 419, 101
+        with factory.begin() as db:
+            db.add(Installation(id=installation_id, account_login="fixture"))
+        index, remote, authority, reader = mock_reader(factory, embed=lambda texts: [[0.0] * DIMENSION for _ in texts])
+        request.addfinalizer(index.close)
+        revision = authority.stage(installation_id, "rules.md", policy)
+        authority.activate(reader, installation_id, revision.version, expected_active=None)
+        version = revision.version
+        repository = SimpleNamespace(id=repo_id, full_name="test/repo")
+        monkeypatch.setattr("backend.tools.github_app.get_installation_github",
+                            lambda *args, **kwargs: SimpleNamespace(get_repo=lambda repo: repository))
+        monkeypatch.setattr("backend.tools.github_app.get_installation_token", lambda _: "local-fixture")
+        monkeypatch.setattr("backend.services.review_service.checkout_pr",
+                            lambda *args, **kwargs: nullcontext(SimpleNamespace(path=str(tmp_path))))
+    else:
+        from backend.rag.ingest import ingest, resolve_active_collection
+
+        standards = tmp_path / "fixture_standards"
+        standards.mkdir()
+        (standards / "rules.md").write_text(policy, encoding="utf-8")
+        rag_dir = str(tmp_path / "fixture_chroma")
+        monkeypatch.setattr(get_settings(), "chroma_persist_dir", rag_dir)
+        ingest(standards_dir=standards, persist_dir=rag_dir)
+        version = resolve_active_collection()
 
     class FakeLLM:
         def __init__(self, *, repository_input):
@@ -278,16 +306,20 @@ def test_real_agents_git_rag_and_saved_report(pg, tmp_path, monkeypatch):
 
     for module in ["security_agent", "quality_agent", "test_gap_agent", "documentation_agent"]:
         monkeypatch.setattr(f"backend.agents.{module}.LLMClient", FakeLLM)
-    from backend.rag.ingest import resolve_active_collection
-    _, factory, _ = pg
     with factory() as db:
-        review = create_review(db, repo_full_name="test/repo", pr_number=3, head_sha=head, base_sha=base)
-        review.standards_version = resolve_active_collection()
+        review = create_review(db, repo_full_name="test/repo", pr_number=3, head_sha=head, base_sha=base,
+                               installation_id=installation_id, repo_id=repo_id)
         with patch("backend.services.review_service._post_pr_comment") as post:
-            _execute_graph_and_persist(db, review, str(tmp_path))
-            post.assert_not_called()
-            worker.run_next()
-            post.assert_called_once()
+            if reader is None:
+                review.standards_version = version
+                _execute_graph_and_persist(db, review, str(tmp_path))
+                post.assert_not_called()
+                worker.run_next()
+                post.assert_called_once()
+            else:
+                run_review(db, review.id, standards_reader=reader)
+                post.assert_not_called()
+                assert any(call.url.path == "/query" for call in remote.requests)
         db.refresh(review)
         runs = db.query(ReviewAgentRun).filter_by(review_id=review.id).all()
         assert review.merge_base_sha == base
@@ -299,7 +331,11 @@ def test_real_agents_git_rag_and_saved_report(pg, tmp_path, monkeypatch):
         findings = db.query(Finding).filter_by(review_id=review.id).all()
         assert {"security", "test_gap", "documentation"} <= {finding.agent for finding in findings}
         assert sum(bool(finding.fix_data) for finding in findings) >= 2
-        assert review.status == "completed" and review.delivery_status == "posted"
+        assert review.standards_version == version
+        assert review.status == "completed"
+        assert review.delivery_status == ("posted" if reader is None else "pending")
+        if reader is not None:
+            assert review.attempt == 1
         events = db.query(ReviewProgress).filter_by(review_id=review.id).order_by(ReviewProgress.id).all()
         assert events[-1].stage == 'aggregation' and events[-1].status == 'ok'
         assert len([event for event in events if event.stage == 'agent' and event.status == 'ok']) == 4

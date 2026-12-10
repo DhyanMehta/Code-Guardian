@@ -202,6 +202,7 @@ class QualityAgent:
         *,
         llm_client: LLMClient | None = None,
         retriever_fn=None,
+        standards_reader=None,
         persist_dir: str | None = None,
         installation_id: int | None = None,
         standards_version: str | None = None,
@@ -210,11 +211,12 @@ class QualityAgent:
         self._llm = llm_client
         self._llm_provided = llm_client is not None
         self._retriever_fn = retriever_fn or retrieve
+        self._standards_reader = standards_reader
         self._persist_dir = persist_dir
         self._installation_id = installation_id
         self._standards_version = standards_version
         self._include_baseline = (
-            (self._retriever_fn is retrieve)
+            (self._retriever_fn is retrieve or self._standards_reader is not None)
             if include_baseline is None
             else include_baseline
         )
@@ -283,7 +285,14 @@ class QualityAgent:
         from backend.services.agent_coverage import batches_failed
         review_id = getattr(checkpoints, "review_id", None)
         policy_passages: list[RetrievedPassage] = []
-        if self._retriever_fn is retrieve:
+        if self._standards_reader is not None:
+            try:
+                policy_passages = self._standards_reader.load_policy_passages(
+                    installation_id=target_inst_id, collection_name=self._standards_version,
+                )
+            except Exception:
+                result.mark_degraded("Pinned standards policy passages are unavailable.")
+        elif self._retriever_fn is retrieve:
             policy_passages = load_policy_passages(
                 persist_dir=self._persist_dir,
                 installation_id=target_inst_id,
@@ -322,11 +331,12 @@ class QualityAgent:
                     passages=[RetrievedPassage(**p) for p in stored['passages']])
             else:
                 try:
-                    retrieval = self._retriever_fn(
-                        self._build_retrieval_query(batch, batch_files, workspace_path),
-                        top_k=DEFAULT_TOP_K, persist_dir=self._persist_dir,
-                        installation_id=target_inst_id, collection_name=self._standards_version,
-                    )
+                    query = self._build_retrieval_query(batch, batch_files, workspace_path)
+                    scope = {"installation_id": target_inst_id, "collection_name": self._standards_version}
+                    if self._standards_reader is not None:
+                        retrieval = self._standards_reader.retrieve(query, top_k=DEFAULT_TOP_K, **scope)
+                    else:
+                        retrieval = self._retriever_fn(query, top_k=DEFAULT_TOP_K, persist_dir=self._persist_dir, **scope)
                 except Exception as exc:
                     logger.warning("review=%s phase=retrieval batch=%d error=%s",
                                    review_id, index + 1, type(exc).__name__)

@@ -19,6 +19,7 @@ import re
 import threading
 from time import monotonic
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 from sqlalchemy import text, update
 from sqlalchemy.exc import IntegrityError
@@ -37,6 +38,9 @@ from backend.services.report_builder import (
     no_findings_text,
 )
 from backend.tools.workspace import checkout_pr
+
+if TYPE_CHECKING:
+    from backend.rag.pinecone_store import StandardsReader
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +122,10 @@ def start_review(db: Session, review: Review) -> bool:
         return False
 
 
-def run_review(db: Session, review_id: int, *, installation_id: int | None = None) -> None:
+def run_review(
+    db: Session, review_id: int, *, installation_id: int | None = None,
+    standards_reader: StandardsReader | None = None,
+) -> None:
     """Execute a full review run (blocking). Called from a background task."""
     review = db.get(Review, review_id)
     if review is None:
@@ -145,7 +152,8 @@ def run_review(db: Session, review_id: int, *, installation_id: int | None = Non
         return
 
     try:
-        _run_review_body(db, review, installation_id=installation_id or review.installation_id)
+        options = {"standards_reader": standards_reader} if standards_reader is not None else {}
+        _run_review_body(db, review, installation_id=installation_id or review.installation_id, **options)
     except Exception as exc:
         logger.exception("Review %d failed", review_id)
         db.rollback()
@@ -156,7 +164,7 @@ def run_review(db: Session, review_id: int, *, installation_id: int | None = Non
         db.commit()
 
 
-def _run_review_body(db, review, *, installation_id=None):
+def _run_review_body(db, review, *, installation_id=None, standards_reader: StandardsReader | None = None):
     review_id = review.id
     timeout = get_settings().review_timeout_seconds
     analysis_deadline = monotonic() + timeout - min(120, timeout / 4)
@@ -166,10 +174,12 @@ def _run_review_body(db, review, *, installation_id=None):
         inst = db.get(Installation, installation_id)
         if inst and (inst.suspended_at or inst.uninstalled_at):
             raise RuntimeError("Installation is inactive.")
-        if not review.standards_version:
+        if standards_reader is not None and not review.standards_version and review.attempt == 1:
+            review.standards_version = inst.pinecone_standards_version if inst else None
+        elif standards_reader is None and not review.standards_version:
             review.standards_version = inst.standards_version if inst else None
-    from backend.rag.ingest import resolve_active_collection
-    if not review.standards_version:
+    if standards_reader is None and not review.standards_version:
+        from backend.rag.ingest import resolve_active_collection
         review.standards_version = resolve_active_collection()
     db.commit()
     # Manual work is authorized as the requesting user, automated work as the app.
@@ -216,9 +226,10 @@ def _run_review_body(db, review, *, installation_id=None):
             logger.info("Review %d waiting for global review lock", review_id)
             with _review_run_lock:
                 logger.info("Review %d acquired global review lock", review_id)
+                options = {"standards_reader": standards_reader} if standards_reader is not None else {}
                 _execute_graph_and_persist(
                     db, review, workspace_ctx.path,
-                    installation_id=installation_id, analysis_deadline=analysis_deadline,
+                    installation_id=installation_id, analysis_deadline=analysis_deadline, **options,
                 )
     except Exception as exc:
         logger.exception("Review %d failed: %s", review_id, exc)
@@ -236,6 +247,7 @@ def _execute_graph_and_persist(
     *,
     installation_id: int | None = None,
     analysis_deadline: float | None = None,
+    standards_reader: StandardsReader | None = None,
 ) -> None:
     """Invoke the supervisor graph and persist results."""
     head_sha, merge_base = _resolve_review_revision(workspace_path, review.commit_sha, review.base_sha)
@@ -294,12 +306,17 @@ def _execute_graph_and_persist(
                 review.base_sha, merge_base, review.standards_version, diff, settings.llm_provider,
                 settings.groq_model, settings.gemini_model, settings.llm_tpm_limit,
                 bool(settings.llm_repository_source_allowed(installation_id))]
+    if standards_reader is not None:
+        reader_type = type(standards_reader)
+        identity.append(f"{reader_type.__module__}.{reader_type.__qualname__}")
     if settings.review_provider_request_limit is not None:
         identity.append(settings.review_provider_request_limit)
     fingerprint = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     checkpoints = AgentCheckpoints(db.get_bind(), review.id, fingerprint)
+    options = {"standards_reader": standards_reader} if standards_reader is not None else {}
     graph = build_supervisor_graph(progress=progress, analysis_deadline=analysis_deadline,
-                                   checkpoints=checkpoints, provider_request_limit=settings.review_provider_request_limit)
+                                   checkpoints=checkpoints, provider_request_limit=settings.review_provider_request_limit,
+                                   **options)
     final_state = graph.invoke(initial_state)
     logger.info("review=%s phase=aggregation input outcomes=%s", review.id, final_state.get("agent_outcomes"))
     progress("aggregation", "started")

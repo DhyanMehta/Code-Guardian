@@ -62,7 +62,7 @@ def _run_security_node(state: ReviewState) -> dict[str, Any]:
         }
 
 
-def _run_quality_node(state: ReviewState) -> dict[str, Any]:
+def _run_quality_node(state: ReviewState, *, standards_reader=None) -> dict[str, Any]:
     """Run the Quality Agent; tolerates failure."""
     from backend.agents.quality_agent import QualityAgent
 
@@ -73,7 +73,8 @@ def _run_quality_node(state: ReviewState) -> dict[str, Any]:
     installation_id = state.get("installation_id")
     agent_name = "quality"
     try:
-        agent = QualityAgent(installation_id=installation_id, standards_version=state.get("standards_version"))
+        options = {"standards_reader": standards_reader} if standards_reader is not None else {}
+        agent = QualityAgent(installation_id=installation_id, standards_version=state.get("standards_version"), **options)
         # workspace_path enables the AST symbol-existence gates.
         result = agent.run(
             diff,
@@ -202,7 +203,9 @@ def _aggregate(state: ReviewState) -> dict[str, Any]:
     return {}
 
 
-def build_supervisor_graph(progress=None, *, analysis_deadline=None, checkpoints=None, provider_request_limit=None) -> StateGraph:
+def build_supervisor_graph(
+    progress=None, *, analysis_deadline=None, checkpoints=None, provider_request_limit=None, standards_reader=None,
+) -> StateGraph:
     """Construct and compile the supervisor StateGraph."""
     from langgraph.graph import END, START, StateGraph
     from threading import Event, Lock
@@ -284,7 +287,10 @@ def build_supervisor_graph(progress=None, *, analysis_deadline=None, checkpoints
                             quality["failure_reason"] = None
                     from backend.agents.frontend_analysis import extend_result
                     try:
-                        extend_result(name, state, result)
+                        if standards_reader is None:
+                            extend_result(name, state, result)
+                        else:
+                            extend_result(name, state, result, standards_reader=standards_reader)
                     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
                         result["agent_outcomes"][name] = AgentOutcome.DEGRADED.value
                         coverage.batches["failed"] += 1
@@ -337,7 +343,11 @@ def build_supervisor_graph(progress=None, *, analysis_deadline=None, checkpoints
             return result
         return execute
     graph.add_node("security", tracked("security", _run_security_node))
-    graph.add_node("quality", tracked("quality", _run_quality_node))
+    from functools import partial
+    quality_node = _run_quality_node if standards_reader is None else partial(
+        _run_quality_node, standards_reader=standards_reader,
+    )
+    graph.add_node("quality", tracked("quality", quality_node))
     graph.add_node("test_gap", tracked("test_gap", _run_test_gap_node))
     graph.add_node("documentation", tracked("documentation", _run_documentation_node))
     graph.add_node("aggregate", _aggregate)

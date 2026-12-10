@@ -262,6 +262,7 @@ class Installation(Base):
     standards_chunks: Mapped[int | None] = mapped_column(Integer, nullable=True)
     standards_content: Mapped[str | None] = mapped_column(Text, nullable=True)
     standards_version: Mapped[str | None] = mapped_column(String(255))
+    pinecone_standards_version: Mapped[str | None] = mapped_column(String(64))
     """Raw text/Markdown of the uploaded coding standards document."""
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), default=_utcnow
@@ -276,6 +277,21 @@ class Installation(Base):
         back_populates="installation",
         cascade="all, delete-orphan",
     )
+
+
+class StandardsRevision(Base):
+    """Immutable source for one installation-owned vector revision."""
+
+    __tablename__ = "standards_revisions"
+
+    version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    installation_id: Mapped[int] = mapped_column(ForeignKey("installations.id"), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    markdown: Mapped[str] = mapped_column(Text)
+    embedding_model: Mapped[str] = mapped_column(String(100))
+    chunk_count: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class User(Base):

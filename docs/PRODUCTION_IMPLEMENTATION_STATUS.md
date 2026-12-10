@@ -1,5 +1,38 @@
 # Production implementation status
 
+## Phase 4 — Versioned standards and complete local reviews (partial)
+
+- Migration `45bd197e0f83` adds immutable standards source revisions and a
+  separate active Pinecone version per installation. PostgreSQL owns the text,
+  filename, ownership and version metadata. A migration downgrade refuses to
+  discard authoritative revisions. Local Chroma standards and uploads continue
+  to use their existing pointer.
+- The Pinecone adapter uses installation-derived namespaces, version-filtered
+  search and canonical PostgreSQL passages for citations. The Quality Agent
+  can enumerate all passages from the pinned version for deterministic rules.
+  Activation verifies vector visibility before replacing the active version
+  and checks for concurrent pointer changes. Retained versions can be rebuilt
+  from their original text.
+- The local review service accepts an injected standards reader, captures
+  the active version on the first attempt and preserves it on retries. The
+  controlled review exercises the same four agents and report persistence as
+  the Chroma path, with a disposable PostgreSQL database, real local scanners,
+  synthetic model responses, an in-memory Pinecone transport and no GitHub write.
+- The local golden corpus uses the cached `all-MiniLM-L6-v2` model and a
+  synthetic Euclidean index. A fixture cutoff of `1.1` accepts the three
+  expected citations and rejects an unrelated query. The fixture cutoff has
+  no production default.
+- Local verification passed 651 backend tests with zero skips and four
+  existing collection warnings, 276 frontend tests, the Vite build, and the
+  Linux HTTP smoke test. Alembic reported one head and the PostgreSQL suite
+  exercised fresh upgrades and the migration round trip.
+- Hosted wiring remains open. Advance the Phase 2 acceptance gates with real
+  protected Vercel, Neon, Queue and Sandbox evidence. Validate Pinecone search
+  against the golden corpus with the deployed model artifact and index.
+  Review authorization for transmitting repository-derived embeddings,
+  and verify bounded recovery and quota behavior before enabling any provider
+  traffic, public review intake or report delivery.
+
 ## Phase 3 — Application correctness, privacy and authorization (local gate passed)
 
 ### Local hardening follow-up

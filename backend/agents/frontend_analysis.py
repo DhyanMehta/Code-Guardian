@@ -29,7 +29,7 @@ def parse_sources(sources):
     return json.loads(proc.stdout)
 
 
-def extend_result(name, state, result):
+def extend_result(name, state, result, *, standards_reader=None):
     """Append deterministic frontend results to the existing agent result shape."""
     if name == "security":
         return
@@ -62,16 +62,19 @@ def extend_result(name, state, result):
     rules = []
     if name == "quality":
         from backend.agents.quality_rules import resolve_supported_rules
-        from backend.rag.retriever import load_policy_passages, retrieve
+        from backend.rag.retriever import DEFAULT_TOP_K, load_policy_passages, retrieve
 
         inst_id = state.get("installation_id")
         std_ver = state.get("standards_version")
         retrieved_passages = []
         try:
-            retrieval = retrieve(
+            search = standards_reader.retrieve if standards_reader is not None else retrieve
+            options = {"top_k": DEFAULT_TOP_K} if standards_reader is not None else {}
+            retrieval = search(
                 "JavaScript TypeScript function length positional parameter limits",
                 installation_id=inst_id,
                 collection_name=std_ver,
+                **options,
             )
             if retrieval.has_context:
                 retrieved_passages = retrieval.passages
@@ -89,11 +92,16 @@ def extend_result(name, state, result):
             getattr(retrieve, "__module__", "") == "backend.rag.retriever"
             and getattr(retrieve, "__name__", "") == "retrieve"
         )
-        policy_passages = (
-            load_policy_passages(installation_id=inst_id, collection_name=std_ver)
-            if use_real_policy or not retrieved_passages
-            else []
-        )
+        try:
+            policy_loader = standards_reader.load_policy_passages if standards_reader is not None else load_policy_passages
+            policy_passages = (
+                policy_loader(installation_id=inst_id, collection_name=std_ver)
+                if standards_reader is not None or use_real_policy or not retrieved_passages else []
+            )
+        except Exception:
+            policy_passages = []
+            result["agent_outcomes"][name] = "degraded"
+            result.setdefault("agent_notes", {}).setdefault(name, []).append("Pinned frontend policy passages are unavailable.")
         rules, rule_notes = resolve_supported_rules(
             retrieved_passages,
             policy_passages=policy_passages,
