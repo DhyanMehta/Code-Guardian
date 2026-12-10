@@ -51,7 +51,7 @@ def publication(monkeypatch):
         db.flush()
         db.add(UserInstallation(user_id=user.id, installation_id=inst.id, role="admin"))
         review = Review(
-            repo_full_name="owner/repo", pr_number=1, commit_sha="pinned-head",
+            repo_full_name="owner/repo", repo_id=101, pr_number=1, commit_sha="pinned-head",
             installation_id=inst.id, requested_by=user.id, status="completed",
             report_markdown="## Saved report", delivery_status="pending",
         )
@@ -93,7 +93,7 @@ def test_both_review_origins_publish_as_installation_bot(publication, manual):
     p.user_client.assert_not_called()
     p.legacy_client.assert_not_called()
     if manual:
-        p.authorize.assert_called_once_with(p.user, p.inst.id, "owner/repo", write=True, repo_id=None)
+        p.authorize.assert_called_once_with(p.user, p.inst.id, "owner/repo", write=True, repo_id=101)
     else:
         p.authorize.assert_not_called()
 

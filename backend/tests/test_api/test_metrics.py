@@ -25,9 +25,11 @@ def _setup_auth(client):
 
 
 def _review(session, *, pr, created, status="completed", **kwargs):
+    name = kwargs.pop("repo", "owner/repo")
     review = Review(
         installation_id=kwargs.pop("installation_id", TEST_INSTALLATION_ID),
-        repo_full_name=kwargs.pop("repo", "owner/repo"),
+        repo_full_name=name,
+        repo_id={"owner/repo": 101, "other/repo": 102, "devuser/httpx": 103}.get(name),
         pr_number=pr,
         commit_sha="c" * 40,
         status=status,

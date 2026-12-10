@@ -61,6 +61,7 @@ class Review(Base):
     hosted_evidence: Mapped[str | None] = mapped_column(Text)
     commit_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
     base_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    merge_base_sha: Mapped[str | None] = mapped_column(String(40))
     base_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
     delivery_id: Mapped[str | None] = mapped_column(String(255), unique=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

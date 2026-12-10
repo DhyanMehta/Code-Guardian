@@ -150,7 +150,7 @@ def test_repository_access_cannot_cross_installations_or_follow_a_reused_name(pg
             [{"id": 701, "full_name": "owner/renamed"}, {"id": 702, "full_name": "owner/reused"}]
             if install == 90 else []
         ))
-        query = db.query(Review).filter(authorization.authorized_review_scope(user, allow_legacy=False))
+        query = db.query(Review).filter(authorization.authorized_review_scope(user))
         assert [row.pr_number for row in query.all()] == [2]
 
 
@@ -210,7 +210,7 @@ def test_atomic_report_and_delivery_failure(pg, tmp_path):
     with factory() as db:
         review = create_review(db, repo_full_name="test/repo", pr_number=2, head_sha="a")
         state = {"agent_outcomes": {name: "ok" for name in ["security", "quality", "test_gap", "documentation"]}}
-        with patch("backend.services.review_service._get_changed_files", return_value=[]), patch("backend.services.review_service._get_diff", return_value=""), patch("backend.services.review_service.build_supervisor_graph") as graph, patch("backend.services.review_service._post_pr_comment", side_effect=RuntimeError("delivery down")):
+        with patch("backend.services.review_service._get_changed_files", return_value=[]), patch("backend.services.review_service._get_diff", return_value=""), patch("backend.services.review_service._resolve_review_revision", return_value=("a" * 40, "b" * 40)), patch("backend.services.review_service.build_supervisor_graph") as graph, patch("backend.services.review_service._post_pr_comment", side_effect=RuntimeError("delivery down")):
             graph.return_value.invoke.return_value = state
             _execute_graph_and_persist(db, review, str(tmp_path))
         db.refresh(review)
@@ -290,6 +290,8 @@ def test_real_agents_git_rag_and_saved_report(pg, tmp_path, monkeypatch):
             post.assert_called_once()
         db.refresh(review)
         runs = db.query(ReviewAgentRun).filter_by(review_id=review.id).all()
+        assert review.merge_base_sha == base
+        assert base in review.report_markdown
         assert len(runs) == 4
         assert all(run.outcome == "ok" for run in runs), [(run.agent, run.outcome, run.notes) for run in runs]
         security = next(run for run in runs if run.agent == "security")
@@ -372,7 +374,7 @@ def test_report_delivery_reconciles_existing_comment_and_skips_stale_head(pg):
         db.add(Installation(id=990, account_login="owner"))
         db.commit()
         review = create_review(db, repo_full_name="owner/repo", pr_number=1,
-                               head_sha="old", installation_id=990)
+                               head_sha="old", installation_id=990, repo_id=101)
         review.status = "completed"
         review.report_markdown = "Saved report."
         review.delivery_status = "pending"

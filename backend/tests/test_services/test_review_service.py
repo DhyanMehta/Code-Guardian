@@ -96,12 +96,16 @@ class TestRunReviewAndPostCommentAuth:
             pr_number=15,
             head_sha="sha123",
             installation_id=987654,
+            repo_id=101,
         )
 
-        with patch("backend.tools.github_app.get_installation_token", return_value="inst-token-xyz") as mock_token, \
+        with patch("backend.tools.github_app.get_installation_github") as installation_client, \
+             patch("backend.tools.github_app.get_installation_token", return_value="inst-token-xyz") as mock_token, \
              patch("backend.services.review_service.checkout_pr") as mock_checkout, \
              patch("backend.services.review_service._execute_graph_and_persist") as mock_exec:
             mock_checkout.return_value.__enter__.return_value.path = "/fake/path"
+            installation_client.return_value.get_repo.return_value.id = 101
+            installation_client.return_value.get_repo.return_value.full_name = "owner/repo"
 
             run_review(db_session, review.id, installation_id=987654)
 
@@ -136,6 +140,7 @@ class TestRunReviewAndPostCommentAuth:
             pr_number=20,
             head_sha="sha789",
             installation_id=112233,
+            repo_id=101,
         )
         from backend.db.models import Installation
         db_session.add(Installation(id=112233, account_login="owner"))
@@ -165,7 +170,7 @@ class TestRunReviewAndPostCommentAuth:
         ):
             _post_pr_comment(review, "## Comment", installation_id=112233)
             mock_get_gh.assert_called_once_with(112233, retry=0)
-            mock_gh.get_repo.assert_called_once_with("owner/repo")
+            mock_gh.get_repo.assert_called_once_with(101)
             mock_repo.get_pull.assert_called_once_with(20)
             mock_pr.create_issue_comment.assert_called_once_with(body)
 
@@ -436,7 +441,9 @@ class TestRunReview:
         )
 
         with patch("backend.services.review_service._get_changed_files", return_value=["app.py"]):
-            with patch("backend.services.review_service._get_diff", return_value="diff content"):
+            with patch("backend.services.review_service._get_diff", return_value="diff content"), patch(
+                "backend.services.review_service._resolve_review_revision", return_value=("a" * 40, "b" * 40),
+            ):
                 run_review(db_session, review.id)
 
         db_session.refresh(review)
@@ -507,7 +514,9 @@ class TestReviewStateTransitions:
         assert review.status == "pending"
 
         with patch("backend.services.review_service._get_changed_files", return_value=[]):
-            with patch("backend.services.review_service._get_diff", return_value=""):
+            with patch("backend.services.review_service._get_diff", return_value=""), patch(
+                "backend.services.review_service._resolve_review_revision", return_value=("a" * 40, "b" * 40),
+            ):
                 run_review(db_session, review.id)
 
         db_session.refresh(review)
@@ -756,6 +765,30 @@ class TestMultiCommitPRDiff:
         assert "feature3.py" in diff
         assert "feature4.py" in diff
 
+    def test_exact_revision_handles_rename_spaces_and_unicode(self, tmp_path):
+        import subprocess
+        from pathlib import Path
+        from backend.agents._diff_utils import parse_diff_hunks
+        from backend.services.review_service import _get_changed_files, _get_diff, _resolve_review_revision
+
+        repo, _, base = self._setup_multi_commit_repo(tmp_path)
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+        renamed = "café rules.py"
+        git("mv", "feature1.py", renamed)
+        with (Path(repo) / renamed).open("a", encoding="utf-8") as out:
+            out.write("# changed\n")
+        git("add", "--", renamed)
+        git("commit", "-m", "Rename and edit a file")
+        head = git("rev-parse", "HEAD")
+        assert _resolve_review_revision(repo, head, base) == (head, base)
+        assert _get_changed_files(repo, merge_base=base, head_sha=head) == [renamed]
+        diff = _get_diff(repo, merge_base=base, head_sha=head)
+        assert parse_diff_hunks(diff, include_deletions=False) == {renamed: [(3, 3)]}
+        with pytest.raises(RuntimeError, match="does not match"):
+            _resolve_review_revision(repo, base, base)
     def test_multi_commit_pr_requires_recorded_base(self, tmp_path):
         from backend.services.review_service import _get_changed_files, _get_diff
 
@@ -765,6 +798,46 @@ class TestMultiCommitPRDiff:
             _get_changed_files(repo_dir, base_ref="main")
         with pytest.raises(RuntimeError, match="merge base"):
             _get_diff(repo_dir, base_ref="main")
+
+    def test_empty_binary_deleted_and_shallow_git_scope(self, tmp_path):
+        import subprocess
+        from pathlib import Path
+        from backend.agents._diff_utils import parse_diff_hunks
+        from backend.services.review_service import _get_changed_files, _get_diff, _resolve_review_revision
+
+        repo, _, head = self._setup_multi_commit_repo(tmp_path)
+        root = Path(repo)
+        assert _get_diff(repo, merge_base=head, head_sha=head) == ""
+        (root / "feature1.py").unlink()
+        (root / "binary.py").write_bytes(b"\0\xfc")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-m", "Binary and deletion fixture"], cwd=repo, check=True)
+        new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        assert set(_get_changed_files(repo, merge_base=head, head_sha=new_head)) == {"binary.py", "feature1.py"}
+        diff = _get_diff(repo, merge_base=head, head_sha=new_head)
+        assert "Binary files" in diff and "+++ /dev/null" in diff
+        assert not parse_diff_hunks(diff, include_deletions=False)
+
+        shallow = str(tmp_path / "shallow")
+        subprocess.run(["git", "clone", "--depth=1", root.as_uri(), shallow], check=True)
+        with pytest.raises(RuntimeError, match="merge base"):
+            _resolve_review_revision(shallow, new_head, head)
+
+    def test_oversized_diff_and_file_count_fail_closed(self, tmp_path):
+        import subprocess
+        from pathlib import Path
+        from backend.services.review_service import _get_changed_files, _get_diff
+
+        repo, _, head = self._setup_multi_commit_repo(tmp_path)
+        for index in range(501):
+            (Path(repo) / f"file-{index}.txt").write_text("x\n", encoding="utf-8")
+        (Path(repo) / "large.txt").write_text("x" * (4 * 1024 * 1024), encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-m", "Oversized fixture"], cwd=repo, check=True)
+        with pytest.raises(RuntimeError, match="file count"):
+            _get_changed_files(repo, merge_base=head)
+        with pytest.raises(RuntimeError, match="Cannot read PR diff"):
+            _get_diff(repo, merge_base=head)
 
     def test_fork_pr_diff_and_changed_files(self, tmp_path):
         from backend.services.review_service import _get_changed_files, _get_diff

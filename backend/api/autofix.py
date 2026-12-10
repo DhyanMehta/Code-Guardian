@@ -60,7 +60,7 @@ def _get_authorized_review(
         for link in current_user.installation_links
         if link.installation and not link.installation.uninstalled_at
     ]
-    if review.installation_id not in allowed_inst_ids:
+    if review.installation_id not in allowed_inst_ids or not review.repo_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this review.",

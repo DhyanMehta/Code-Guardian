@@ -321,6 +321,21 @@ def test_empty_or_unavailable_pr_scope_never_falls_back_to_workspace(diff, outco
     assert result.outcome is outcome
 
 
+def test_quoted_paths_decode_git_bytes_and_added_header_text_cannot_change_scope():
+    from backend.agents._diff_utils import parse_diff_hunks
+
+    diff = (
+        'diff --git a/x b/x\n'
+        '+++ "b/caf\\303\\251 rules\\t.py"\n'
+        '@@ -0,0 +1,2 @@\n'
+        '+++ b/unrelated.py\n'
+        '+value = 1\n'
+    )
+    assert parse_diff_hunks(diff, include_deletions=False) == {"café rules\t.py": [(1, 2)]}
+    deleted = "diff --git a/file.py b/file.py\n--- a/file.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+    assert parse_diff_hunks(deleted, include_deletions=False) == {}
+
+
 def test_explicit_standalone_scan_reports_workspace_findings() -> None:
     f1 = _finding_at("B101", "anywhere.py", 999)
     agent = _agent(bandit=lambda p: [f1], llm=_FakeLLM("{}"))

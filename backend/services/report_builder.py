@@ -403,6 +403,7 @@ def format_pr_comment(
     report: AggregatedReport,
     pr_number: int,
     commit_sha: str = "",
+    merge_base_sha: str | None = None,
 ) -> str:
     """Render the aggregated report as a GitHub PR-comment markdown string."""
     lines: list[str] = []
@@ -412,6 +413,8 @@ def format_pr_comment(
     lines.append(f"**Status**: {coverage_headline(report)}")
     if commit_sha:
         lines.append(f"**Commit**: `{commit_sha[:7]}`")
+    if merge_base_sha:
+        lines.append(f"**Merge base**: `{merge_base_sha}`")
     lines.append("")
 
     # Summary counts

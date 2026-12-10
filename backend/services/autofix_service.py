@@ -221,7 +221,7 @@ def approve_autofix(
     proposal_sha, branch, head_sha = review.autofix_commit_sha, review.autofix_branch, review.commit_sha
     if not proposal_sha or not re.fullmatch(r"[0-9a-f]{40}", proposal_sha) or not branch:
         raise AutofixError("The proposal has no verifiable recorded commit.")
-    if user is None or review.installation_id is None:
+    if user is None or review.installation_id is None or not review.repo_id:
         raise AutofixError("Approval requires an authenticated repository collaborator.")
 
     from backend.services.authorization import require_repo, user_github

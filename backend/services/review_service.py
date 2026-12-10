@@ -161,6 +161,8 @@ def _run_review_body(db, review, *, installation_id=None):
     timeout = get_settings().review_timeout_seconds
     analysis_deadline = monotonic() + timeout - min(120, timeout / 4)
     if installation_id:
+        if not review.repo_id:
+            raise RuntimeError("Historical review repository identity is unresolved.")
         inst = db.get(Installation, installation_id)
         if inst and (inst.suspended_at or inst.uninstalled_at):
             raise RuntimeError("Installation is inactive.")
@@ -179,8 +181,11 @@ def _run_review_body(db, review, *, installation_id=None):
         require_repo(user, installation_id, review.repo_full_name, write=True, repo_id=review.repo_id)
         github_token = user_token(user)
     if installation_id is not None:
-        from backend.tools.github_app import get_installation_token
+        from backend.tools.github_app import get_installation_github, get_installation_token
         if not review.requested_by:
+            repository = get_installation_github(installation_id, retry=0).get_repo(review.repo_id)
+            if repository.id != review.repo_id or repository.full_name != review.repo_full_name:
+                raise RuntimeError("The recorded repository no longer matches this installation.")
             github_token = get_installation_token(installation_id)
     elif not review.requested_by:
         settings = get_settings()
@@ -233,10 +238,14 @@ def _execute_graph_and_persist(
     analysis_deadline: float | None = None,
 ) -> None:
     """Invoke the supervisor graph and persist results."""
+    head_sha, merge_base = _resolve_review_revision(workspace_path, review.commit_sha, review.base_sha)
+    if review.merge_base_sha is not None and review.merge_base_sha != merge_base:
+        raise RuntimeError("The resolved PR scope changed after the first analysis attempt.")
+    review.merge_base_sha = merge_base
+    db.commit()
     changed_files = _get_changed_files(
         workspace_path,
-        base_sha=review.base_sha,
-        base_ref=review.base_ref,
+        merge_base=merge_base, head_sha=head_sha,
     )
     pr_metadata = PRMetadata(
         repo_full_name=review.repo_full_name,
@@ -247,8 +256,7 @@ def _execute_graph_and_persist(
 
     diff = _get_diff(
         workspace_path,
-        base_sha=review.base_sha,
-        base_ref=review.base_ref,
+        merge_base=merge_base, head_sha=head_sha,
     )
     from backend.agents._diff_utils import parse_diff_hunks
 
@@ -283,7 +291,7 @@ def _execute_graph_and_persist(
     from backend.services.agent_checkpoints import AgentCheckpoints, validation_fingerprint
     settings = get_settings()
     identity = ["agent-correctness-v6-source-policy", validation_fingerprint(), installation_id, review.repo_full_name, review.commit_sha,
-                review.base_sha, review.standards_version, diff, settings.llm_provider,
+                review.base_sha, merge_base, review.standards_version, diff, settings.llm_provider,
                 settings.groq_model, settings.gemini_model, settings.llm_tpm_limit,
                 bool(settings.llm_repository_source_allowed(installation_id))]
     if settings.review_provider_request_limit is not None:
@@ -304,6 +312,7 @@ def _execute_graph_and_persist(
         report,
         pr_number=review.pr_number,
         commit_sha=review.commit_sha or "",
+        merge_base_sha=review.merge_base_sha,
     )
     review.report_markdown = comment_md
     review.delivery_status = "pending"
@@ -450,7 +459,7 @@ def _publication_client(review: Review, installation_id: int | None):
     if installation is None or installation.uninstalled_at or installation.suspended_at:
         raise ValueError("Review installation is unavailable.")
     parts = review.repo_full_name.split("/")
-    if len(parts) != 2 or not all(parts) or not review.pr_number or not review.commit_sha:
+    if len(parts) != 2 or not all(parts) or not review.pr_number or not review.commit_sha or not review.repo_id:
         raise ValueError("Review has incomplete pull request context.")
     if review.requested_by is not None:
         user = db.get(User, review.requested_by)
@@ -578,6 +587,8 @@ def _resolve_base_target(
     workspace_path: str,
     base_sha: str | None = None,
     base_ref: str | None = None,
+    *,
+    head_sha: str = "HEAD",
 ) -> str:
     """Resolve the base commit target to diff HEAD against.
 
@@ -587,22 +598,34 @@ def _resolve_base_target(
     if base_sha and re.fullmatch(r"[0-9a-f]{40}", base_sha):
         check = _run_git_diff(workspace_path, ["cat-file", "-t", base_sha], "check base_sha")
         if check and check.strip() == "commit":
-            mb = _run_git_diff(workspace_path, ["merge-base", base_sha, "HEAD"], "merge-base")
-            if mb and mb.strip():
+            mb = _run_git_diff(workspace_path, ["merge-base", "--all", base_sha, head_sha], "merge-base")
+            if mb and re.fullmatch(r"[0-9a-f]{40}", mb.strip()):
                 return mb.strip()
 
     raise RuntimeError("Cannot determine the PR merge base; review input is unavailable.")
+
+
+def _resolve_review_revision(workspace_path, recorded_head, recorded_base) -> tuple[str, str]:
+    actual_head = _run_git_diff(workspace_path, ["rev-parse", "--verify", "HEAD"], "review head")
+    if not recorded_head or not re.fullmatch(r"[0-9a-f]{40}", recorded_head):
+        raise RuntimeError("The recorded PR head is unavailable.")
+    if not actual_head or actual_head.strip() != recorded_head:
+        raise RuntimeError("The checkout does not match the recorded PR head.")
+    return recorded_head, _resolve_base_target(workspace_path, recorded_base, head_sha=recorded_head)
 
 
 def _get_changed_files(
     workspace_path: str,
     base_sha: str | None = None,
     base_ref: str | None = None,
+    *,
+    merge_base: str | None = None,
+    head_sha: str = "HEAD",
 ) -> list[str]:
     """Get list of changed files from the workspace (via git diff --name-only)."""
-    base_target = _resolve_base_target(workspace_path, base_sha, base_ref)
+    base_target = merge_base or _resolve_base_target(workspace_path, base_sha, base_ref, head_sha=head_sha)
     out = _run_git_diff(
-        workspace_path, ["diff", "--name-only", "-z", base_target, "HEAD"], "changed files"
+        workspace_path, ["diff", "--name-only", "--find-renames", "-z", base_target, head_sha, "--"], "changed files"
     )
     if out is None:
         raise RuntimeError("Cannot read PR changed files.")
@@ -616,11 +639,14 @@ def _get_diff(
     workspace_path: str,
     base_sha: str | None = None,
     base_ref: str | None = None,
+    *,
+    merge_base: str | None = None,
+    head_sha: str = "HEAD",
 ) -> str:
     """Get unified diff from the workspace."""
-    base_target = _resolve_base_target(workspace_path, base_sha, base_ref)
+    base_target = merge_base or _resolve_base_target(workspace_path, base_sha, base_ref, head_sha=head_sha)
     out = _run_git_diff(workspace_path, [
-        "-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", base_target, "HEAD",
+        "-c", "core.quotepath=false", "diff", "--find-renames", "--no-ext-diff", "--no-textconv", base_target, head_sha, "--",
     ], "diff")
     if out is None:
         raise RuntimeError("Cannot read PR diff.")

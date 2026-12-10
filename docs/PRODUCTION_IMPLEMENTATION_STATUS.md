@@ -1,6 +1,47 @@
 # Production implementation status
 
-## Phase 3 — Application correctness, privacy and authorization (PARTIAL)
+## Phase 3 — Application correctness, privacy and authorization (local gate passed)
+
+### Local hardening follow-up
+
+- Migration `f41bc8e72d60` adds nullable `reviews.merge_base_sha`. Review
+  execution verifies the detached checkout against the recorded head, rejects
+  absent or ambiguous Git history, and uses the exact resolved revision pair
+  for the change list, patch, checkpoint identity and report. Hosted Bandit
+  fixtures have no Git history, so their value remains null.
+- `reviews.repo_id IS NULL` is the durable marker for unresolved historical
+  repository identity. Local and hosted review lists, metrics, detail, reports
+  and auto-fix exclude these rows. The worker also refuses installation-backed
+  analysis or bot delivery without a recorded ID. Nothing backfills IDs from
+  repository names. The available review rows and fixture history do not
+  establish historical ownership for those records. Only authenticated
+  historical ingestion evidence tied to the original review could justify a
+  later, audited reconciliation.
+- Opted-in repository prompts require a successful native Gitleaks 8.30.1
+  stdin screen in addition to the credential-pattern screen. Scanner failure,
+  uncertain classification, oversized input and disabled installation policy
+  prevent a send. Retries reuse copies of the classified payload. Screening
+  remains a defense in depth for approved content.
+- Gitleaks never invokes Docker. Local development uses the pinned native
+  executable or the verified executable already built into the backend image.
+  Hosted sandbox images require their own trusted native scanner and must not
+  receive a Docker socket or host path mounts.
+- The two tracked test scripts no longer carry the historical credential-like
+  literals. The path probe generates disposable synthetic data locally. The
+  public release gate still requires private review of the six prior history
+  matches. The script context establishes fixture intent but there is no
+  issuer or trustworthy provenance record for every historical literal.
+  No values were reproduced, no scanner exception was added, and no history
+  was rewritten.
+- The full backend suite passed 648 tests with zero skips and four collection
+  warnings using Windows Python 3.11.9, disposable PostgreSQL 18 and real local
+  scanners. The frontend suite and Vite build passed. The Linux Python 3.12.3
+  HTTP smoke test passed using previously installed locked wheels. Native
+  Gitleaks stdin checks passed for both clean and harmless synthetic input,
+  and the candidate tracked release tree passed the secret scan. The all-refs
+  scan still returned six historical matches. No hosted resources were used.
+
+### Previous Phase 3 checkpoint
 
 Runtime Gitleaks commit `356249ff7c93f4c478b64d4a6adf597aeedc5642`.
 

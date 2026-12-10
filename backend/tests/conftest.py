@@ -144,14 +144,16 @@ def client(monkeypatch) -> TestClient:
 
     # Fake the external GitHub boundary, not the authorization decision. Dedicated
     # authorization tests exercise denial, refresh, revocation and encryption.
+    repositories = {"owner/repo": 101, "other/repo": 102, "devuser/httpx": 103}
+
     def github_response(token, path, *, params=None):
         if path.startswith("/user/installations/"):
             return {"repositories": [
                 {"id": i, "name": name.split("/")[1], "full_name": name, "default_branch": "master"}
-                for i, name in enumerate(["owner/repo", "other/repo", "devuser/httpx"])
+                for name, i in repositories.items()
             ]}
         if path.startswith("/repos/"):
-            return {"permissions": {"push": True}}
+            return {"id": repositories.get(path.removeprefix("/repos/")), "permissions": {"push": True}}
         return {"role": "admin", "state": "active"}
     monkeypatch.setattr("backend.services.authorization.user_token", lambda user: "fake-user-token")
     monkeypatch.setattr("backend.services.authorization.github_json", github_response)

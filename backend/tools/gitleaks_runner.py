@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 from backend.tools.results import (
-    RawFinding, ScannerExecutionError, ScannerNotFoundError, ScannerOutputError,
+    RawFinding, ScannerExecutionError, ScannerOutputError,
     ScannerTimeoutError, Severity, _resolve_executable, run_process,
 )
 
@@ -19,10 +18,9 @@ GITLEAKS_VERSION = "8.30.1"
 DEFAULT_TIMEOUT = 300
 MAX_REPORT_BYTES = 4 * 1024 * 1024
 _RULE = re.compile(r"[A-Za-z0-9_.-]{1,160}")
-_DOCKER_IMAGE = f"zricethezav/gitleaks:v{GITLEAKS_VERSION}"
 
 
-def parse_output(report_json: str, *, path_prefix: str = "") -> list[RawFinding]:
+def parse_output(report_json: str, *, from_stdin: bool = False) -> list[RawFinding]:
     """Keep safe structured fields. Discard scanner descriptions and matches."""
     try:
         rows = json.loads(report_json)
@@ -40,26 +38,25 @@ def parse_output(report_json: str, *, path_prefix: str = "") -> list[RawFinding]
         rule, path, line = item.get("RuleID"), item.get("File"), item.get("StartLine")
         if (
             not isinstance(rule, str) or not _RULE.fullmatch(rule)
-            or not isinstance(path, str) or not 0 < len(path) <= 4096
+            or not isinstance(path, str) or len(path) > 4096 or (not path and not from_stdin)
             or any(ord(char) < 32 for char in path)
             or type(line) is not int or line < 1
         ):
             malformed = True
             continue
-        relative = path.replace("\\", "/")
-        if path_prefix:
-            relative = relative.removeprefix(path_prefix + "/")
+        relative = "stdin" if from_stdin else path.replace("\\", "/")
         findings.append(RawFinding(SCANNER, rule, "Potential secret detected", Severity.HIGH, relative, line))
     if malformed:
         raise ScannerOutputError(SCANNER, "Malformed finding records.", partial_findings=findings)
     return findings
 
 
-def _scan(command: list[str], *, timeout: int) -> int:
+def _scan(command: list[str], *, timeout: int, input_data: bytes | None = None) -> int:
     # Keep provider stdout/stderr out of process memory and logs.
     try:
         return subprocess.run(
-            command, timeout=timeout, check=False, stdin=subprocess.DEVNULL,
+            command, timeout=timeout, check=False, input=input_data,
+            stdin=subprocess.DEVNULL if input_data is None else None,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         ).returncode
     except subprocess.TimeoutExpired:
@@ -69,43 +66,45 @@ def _scan(command: list[str], *, timeout: int) -> int:
 
 
 def run(target_path: str, *, timeout: int = DEFAULT_TIMEOUT, executable: str = "gitleaks") -> list[RawFinding]:
-    """Scan a directory using a pinned native release or pinned Docker image."""
+    """Scan a directory using the pinned native release."""
+    return _run("dir", str(Path(target_path).resolve()), timeout, executable)
+
+
+def screen_prompt(prompt: bytes) -> list[RawFinding]:
+    """Classify bounded prompt bytes locally without writing input to disk."""
+    if not prompt or len(prompt) > 64 * 1024:
+        raise ScannerOutputError(SCANNER, "Invalid prompt size for local screening.")
+    return _run("stdin", None, 10, "gitleaks", input_data=prompt)
+
+
+def _run(mode, source, timeout, executable, *, input_data=None):
     binary = _resolve_executable(executable)
-    source = str(Path(target_path).resolve())
     with tempfile.TemporaryDirectory(prefix="codeguardian-gitleaks-") as tmp:
         root = Path(tmp)
         (root / "rules.toml").write_text("[extend]\nuseDefault = true\n", encoding="utf-8")
         (root / "ignore").touch()
-        base = [binary]
-        try:
-            version = run_process(SCANNER, [*base, "version"], timeout=min(10, timeout))
-        except ScannerNotFoundError:
-            docker = shutil.which("docker")
-            if not docker:
-                raise
-            base = [
-                docker, "run", "--rm", "--network", "none", "--read-only",
-                "-v", f"{source}:/src:ro", "-v", f"{root}:/out", _DOCKER_IMAGE,
-            ]
-            version = run_process(SCANNER, [*base, "version"], timeout=min(10, timeout))
-            source = "/src"
+        version = run_process(SCANNER, [binary, "version"], timeout=min(10, timeout))
         if version.returncode != 0 or version.stdout.strip() != GITLEAKS_VERSION:
             raise ScannerExecutionError(SCANNER, f"Gitleaks {GITLEAKS_VERSION} is required.")
 
-        output_dir = "/out" if source == "/src" and len(base) > 1 else str(root)
         report = root / "report.json"
-        status = _scan([
-            *base, "dir", "--config", f"{output_dir}/rules.toml",
-            "--gitleaks-ignore-path", f"{output_dir}/ignore", "--ignore-gitleaks-allow",
+        command = [
+            binary, mode, "--config", str(root / "rules.toml"),
+            "--gitleaks-ignore-path", str(root / "ignore"), "--ignore-gitleaks-allow",
             "--redact=100", "--no-banner", "--report-format", "json",
-            "--report-path", f"{output_dir}/report.json", "--exit-code", "1", "--", source,
-        ], timeout=timeout)
+            "--report-path", str(report), "--exit-code", "1",
+        ]
+        if source is not None:
+            command.extend(["--", source])
+        status = _scan(command, timeout=timeout) if input_data is None else _scan(
+            command, timeout=timeout, input_data=input_data,
+        )
         try:
             with report.open("rb") as stream:
                 data = stream.read(MAX_REPORT_BYTES + 1)
             if len(data) > MAX_REPORT_BYTES:
                 raise ScannerOutputError(SCANNER, "Directory report exceeded the output limit.")
-            findings = parse_output(data.decode("utf-8"), path_prefix="/src" if output_dir == "/out" else "")
+            findings = parse_output(data.decode("utf-8"), from_stdin=mode == "stdin")
         except (OSError, UnicodeError):
             if status not in (0, 1):
                 raise ScannerExecutionError(SCANNER, f"Directory scan exited {status}.") from None

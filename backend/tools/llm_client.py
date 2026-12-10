@@ -52,6 +52,22 @@ _SENSITIVE_CONTENT = re.compile(
 )
 
 
+def _screen_repository_prompt(system_prompt: str, user_prompt: str) -> None:
+    from backend.tools.gitleaks_runner import screen_prompt
+    from backend.tools.results import ScannerError
+
+    if not get_settings().llm_repository_source_allowed(source_installation.get()):
+        raise LLMSourcePolicyError("Repository prompt processing is disabled for this installation.")
+    if _SENSITIVE_CONTENT.search(system_prompt) or _SENSITIVE_CONTENT.search(user_prompt):
+        raise LLMSourcePolicyError("Repository prompt may contain credentials.")
+    try:
+        findings = screen_prompt(f"{system_prompt}\n{user_prompt}".encode("utf-8"))
+    except (ScannerError, UnicodeError):
+        raise LLMSourcePolicyError("Local repository prompt screening could not complete.") from None
+    if findings:
+        raise LLMSourcePolicyError("Repository prompt may contain credentials.")
+
+
 # --------------------------------------------------------------------------- #
 # Typed errors
 # --------------------------------------------------------------------------- #
@@ -500,13 +516,14 @@ class LLMClient:
         output_tokens = max_tokens if max_tokens is not None else _MAX_OUTPUT_TOKENS
         if not 1 <= output_tokens <= _MAX_OUTPUT_TOKENS:
             raise LLMBudgetError("Requested provider output exceeds the permitted token range.")
-        if len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8")) > _MAX_PROMPT_BYTES:
+        try:
+            prompt_size = len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8")) + 1
+        except UnicodeError:
+            raise LLMSourcePolicyError("Provider prompt is not valid UTF-8.") from None
+        if prompt_size > _MAX_PROMPT_BYTES or "\0" in system_prompt or "\0" in user_prompt:
             raise LLMBudgetError("Provider prompt exceeds the configured byte limit.")
         if self.repository_input:
-            if not get_settings().llm_repository_source_allowed(source_installation.get()):
-                raise LLMSourcePolicyError("Repository prompt processing is disabled for this installation.")
-            if _SENSITIVE_CONTENT.search(system_prompt) or _SENSITIVE_CONTENT.search(user_prompt):
-                raise LLMSourcePolicyError("Repository prompt may contain credentials.")
+            _screen_repository_prompt(system_prompt, user_prompt)
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -565,6 +582,10 @@ class LLMClient:
                             if not limiter.can_send(reservation_ts):
                                 raise LLMBudgetError("Provider reservation expired or entered cooldown while waiting for a slot.")
                             request_kwargs = dict(create_kwargs)
+                            if self.repository_input:
+                                if not get_settings().llm_repository_source_allowed(source_installation.get()):
+                                    raise LLMSourcePolicyError("Repository prompt permission is unavailable.")
+                                request_kwargs["messages"] = [dict(message) for message in create_kwargs["messages"]]
                             if remaining() is not None:
                                 request_kwargs["timeout"] = _budget_timeout(self.timeout)
                             if budget is not None and not budget.claim():

@@ -208,7 +208,7 @@ class SecurityAgent:
             return None
         if not diff:
             return {}
-        hunks = parse_diff_hunks(diff)
+        hunks = parse_diff_hunks(diff, include_deletions=False)
         if not any(hunks.values()):
             raise ValueError("The diff contains no readable changed lines.")
         return hunks

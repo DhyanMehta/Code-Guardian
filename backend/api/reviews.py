@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session, selectinload
 
 from backend.agents.state import AgentOutcome
@@ -149,7 +149,6 @@ def _autofix_payload(review: Review) -> dict[str, Any]:
 
 @router.get("")
 def list_reviews(
-    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
     limit: int = Query(50, ge=1, le=200),
@@ -169,7 +168,7 @@ def list_reviews(
     ]
 
     query = db.query(Review).filter(Review.installation_id.in_(allowed_inst_ids))
-    query = query.filter(authorized_review_scope(current_user, allow_legacy=not request.app.state.http_preview))
+    query = query.filter(authorized_review_scope(current_user))
     if repo:
         query = query.filter(Review.repo_full_name == repo)
     if installation_id is not None:
@@ -226,7 +225,6 @@ def list_reviews(
 
 @router.get("/{review_id}")
 def get_review(
-    request: Request,
     review_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -250,7 +248,7 @@ def get_review(
         for link in current_user.installation_links 
         if link.installation and not link.installation.uninstalled_at
     ]
-    if review.installation_id not in allowed_inst_ids or (review.repo_id is None and request.app.state.http_preview):
+    if review.installation_id not in allowed_inst_ids or not review.repo_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this review.",
@@ -274,6 +272,8 @@ def get_review(
         "repo_full_name": review.repo_full_name,
         "pr_number": review.pr_number,
         "commit_sha": review.commit_sha,
+        "base_sha": review.base_sha,
+        "merge_base_sha": review.merge_base_sha,
         "status": review.status,
         "delivery_status": review.delivery_status,
         "delivery_error": review.delivery_error,
@@ -326,7 +326,6 @@ def _rank_findings(findings: list[Finding]) -> list[tuple[Finding, int]]:
 
 @router.get("/{review_id}/report")
 def get_review_report(
-    request: Request,
     review_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -352,7 +351,7 @@ def get_review_report(
         for link in current_user.installation_links
         if link.installation and not link.installation.uninstalled_at
     ]
-    if review.installation_id not in allowed_inst_ids or (review.repo_id is None and request.app.state.http_preview):
+    if review.installation_id not in allowed_inst_ids or not review.repo_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have access to this review.",
@@ -381,6 +380,7 @@ def get_review_report(
         report,
         pr_number=review.pr_number,
         commit_sha=review.commit_sha or "",
+        merge_base_sha=review.merge_base_sha,
     )
 
     return {"review_id": review_id, "markdown": md}

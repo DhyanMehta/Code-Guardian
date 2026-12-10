@@ -312,6 +312,11 @@ def build_supervisor_graph(progress=None, *, analysis_deadline=None, checkpoints
                             if scanner.ok:
                                 coverage.analyzed(supported)
                     scope_gaps = set(state.get("scope_exclusions", [])) & set(coverage.eligible_files)
+                    if name == "security" and "scope_exclusions" in state:
+                        from backend.agents._diff_utils import parse_diff_hunks
+
+                        added = parse_diff_hunks(state.get("diff", ""), include_deletions=False)
+                        scope_gaps.update(path for path in coverage.eligible_files if not added.get(path))
                     if scope_gaps:
                         coverage.analyzed_files = [path for path in coverage.analyzed_files if path not in scope_gaps]
                         coverage.excluded_files.extend(

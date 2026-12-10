@@ -98,7 +98,7 @@ def accessible_repos(user, installation_id: int):
     return github_pages(user_token(user), f"/user/installations/{installation_id}/repositories", "repositories")
 
 
-def authorized_review_scope(user, *, allow_legacy: bool):
+def authorized_review_scope(user):
     """Build repository predicates scoped to the installation that granted access."""
     from sqlalchemy import and_, false, or_
     from backend.db.models import Review
@@ -108,11 +108,7 @@ def authorized_review_scope(user, *, allow_legacy: bool):
         inst = link.installation
         if inst and not inst.uninstalled_at and not inst.suspended_at:
             repos = accessible_repos(user, inst.id)
-            ids = Review.repo_id.in_([repo["id"] for repo in repos if type(repo.get("id")) is int])
-            if allow_legacy:
-                ids = or_(ids, and_(
-                    Review.repo_id.is_(None), Review.repo_full_name.in_([repo["full_name"] for repo in repos]),
-                ))
+            ids = Review.repo_id.in_([repo["id"] for repo in repos if type(repo.get("id")) is int and repo["id"] > 0])
             scopes.append(and_(Review.installation_id == inst.id, ids))
     return or_(false(), *scopes)
 
@@ -128,11 +124,13 @@ def require_repo(user, installation_id: int, name: str, *, write=False, repo_id:
     if len(matches) != 1:
         raise HTTPException(403, "You do not have access to this repository.")
     repository = matches[0]
+    if type(repository.get("id")) is not int or repository["id"] <= 0:
+        raise HTTPException(403, "Repository identity is unavailable.")
     if write:
         if repository["full_name"] != name:
             raise HTTPException(403, "Repository name changed. Refresh the repository selection.")
         details = github_json(user_token(user), f"/repos/{repository['full_name']}")
-        if repo_id is not None and details.get("id") != repo_id:
+        if details.get("id") != repository["id"]:
             raise HTTPException(403, "Repository identity changed.")
         permissions = details.get("permissions", {})
         if not (permissions.get("push") or permissions.get("maintain") or permissions.get("admin")):

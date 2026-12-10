@@ -30,6 +30,7 @@ def _create_completed_review_via_db(client: TestClient):
     review = Review(
         installation_id=TEST_INSTALLATION_ID,
         repo_full_name="owner/repo",
+        repo_id=101,
         pr_number=42,
         commit_sha="abc123",
         status="completed",
@@ -71,6 +72,7 @@ class TestCreateAutofixEndpoint:
         review = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=1,
             commit_sha="sha1",
             status="completed",
@@ -88,6 +90,7 @@ class TestCreateAutofixEndpoint:
         review = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=2,
             commit_sha="sha2",
             status="completed",
@@ -118,6 +121,7 @@ class TestCreateAutofixEndpoint:
         review = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=3,
             commit_sha="sha3",
             status="completed",
@@ -180,6 +184,7 @@ class TestApproveAutofixEndpoint:
         review = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=5,
             commit_sha="sha5",
             status="completed",
@@ -203,6 +208,7 @@ class TestApproveAutofixEndpoint:
         review = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=6,
             commit_sha="sha6",
             status="completed",
@@ -219,6 +225,7 @@ class TestApproveAutofixEndpoint:
         from unittest.mock import MagicMock
 
         github = MagicMock()
+        github.get_repo.return_value.id = 101
         github.get_repo.return_value.get_branch.return_value.commit.sha = remote_sha
         github.get_repo.return_value.get_pull.return_value.head.sha = "sha6"
         monkeypatch.setattr("backend.services.authorization.user_github", lambda user: github)
@@ -242,6 +249,7 @@ class TestRejectAutofixEndpoint:
         review = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=7,
             commit_sha="sha7",
             status="completed",
@@ -263,6 +271,7 @@ class TestRejectAutofixEndpoint:
         review = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=8,
             commit_sha="sha8",
             status="completed",

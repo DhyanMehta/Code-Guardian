@@ -91,7 +91,6 @@ def test_run_missing_binary_is_distinct(monkeypatch: pytest.MonkeyPatch) -> None
         raise ScannerNotFoundError("gitleaks", "binary not found")
 
     monkeypatch.setattr(gitleaks_runner, "run_process", _raise)
-    monkeypatch.setattr(gitleaks_runner.shutil, "which", lambda _: None)
     with pytest.raises(ScannerNotFoundError):
         gitleaks_runner.run("path")
 

@@ -44,6 +44,19 @@ def test_reused_repository_name_cannot_grant_review_or_report_access(client, mon
     assert client.get(f"/reviews/{review_id}/report").status_code == 403
 
 
+def test_unresolved_history_cannot_be_read_by_current_repository_name(client):
+    with _TestSessionLocal.begin() as db:
+        review = Review(installation_id=TEST_INSTALLATION_ID, repo_full_name="owner/repo", pr_number=1)
+        db.add(review)
+        db.flush()
+        review_id = review.id
+    assert client.get(f"/reviews/{review_id}").status_code == 403
+    assert client.get(f"/reviews/{review_id}/report").status_code == 403
+    assert client.get("/reviews").json()["total"] == 0
+    with _TestSessionLocal() as db:
+        assert db.get(Review, review_id).repo_id is None
+
+
 @pytest.fixture()
 def seeded():
     """Two reviews: one with all agents OK, one where Quality could not run."""
@@ -52,6 +65,7 @@ def seeded():
     healthy = Review(
         installation_id=TEST_INSTALLATION_ID,
         repo_full_name="owner/repo",
+        repo_id=101,
         pr_number=1,
         commit_sha="a" * 40,
         status="completed",
@@ -96,6 +110,7 @@ def seeded():
     degraded = Review(
         installation_id=TEST_INSTALLATION_ID,
         repo_full_name="owner/repo",
+        repo_id=101,
         pr_number=2,
         commit_sha="b" * 40,
         status="completed",
@@ -219,6 +234,7 @@ class TestReviewDetail:
         legacy = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=9,
             status="completed",
         )
@@ -289,6 +305,7 @@ class TestReviewReport:
         running = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=7,
             status="running",
         )
@@ -312,6 +329,7 @@ class TestReviewReport:
         skipped = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=8,
             status="skipped",
         )
@@ -344,6 +362,7 @@ class TestScannerStatusFidelity:
         review = Review(
             installation_id=TEST_INSTALLATION_ID,
             repo_full_name="owner/repo",
+            repo_id=101,
             pr_number=11,
             commit_sha="d" * 40,
             status="completed",

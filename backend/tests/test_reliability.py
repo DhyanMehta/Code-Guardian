@@ -73,8 +73,8 @@ def test_repo_read_and_write_are_separate(monkeypatch):
     with _TestSessionLocal() as db:
         user, inst = create_test_auth_env(db)
         monkeypatch.setattr(authorization, "user_token", lambda _: "synthetic")
-        monkeypatch.setattr(authorization, "accessible_repos", lambda *_: [{"full_name": "owner/repo"}])
-        monkeypatch.setattr(authorization, "github_json", lambda *_: {"permissions": {"pull": True}})
+        monkeypatch.setattr(authorization, "accessible_repos", lambda *_: [{"id": 101, "full_name": "owner/repo"}])
+        monkeypatch.setattr(authorization, "github_json", lambda *_: {"id": 101, "permissions": {"pull": True}})
         authorization.require_repo(user, inst.id, "owner/repo")
         with pytest.raises(HTTPException) as error:
             authorization.require_repo(user, inst.id, "owner/repo", write=True)
