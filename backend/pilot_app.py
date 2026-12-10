@@ -1,15 +1,16 @@
 """Optional, separately configured FastAPI entry point for the synthetic pilot."""
 
-import asyncio
 import hmac
 import logging
 import os
+from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select
+from alembic.script import ScriptDirectory
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -18,11 +19,12 @@ from backend.services import hosted_dispatch as dispatch
 from backend.services.hosted_pilot import (
     BASE_SHA,
     INSTALLATION_ID,
+    PILOT_REPOSITORY,
     REPO_ID,
-    cleanup,
+    configured_snapshot,
     fixture_snapshot,
     pilot_sessions,
-    publish_event,
+    recover_pilot,
 )
 from backend.services.review_outbox import enqueue_hosted_review
 
@@ -46,8 +48,25 @@ def require_operator(authorization: Annotated[str, Header()] = "") -> None:
         raise HTTPException(401, "Pilot operator credentials required.")
 
 
+@app.get("/pilot/ready", dependencies=[Depends(require_operator)])
+def pilot_ready():
+    """Check configuration and schema without publishing traffic or creating guests."""
+    checks = {"snapshot_configuration": "ok" if configured_snapshot() else "unavailable"}
+    try:
+        expected = ScriptDirectory(str(Path(__file__).parent / "db" / "migrations")).get_current_head()
+        with pilot_sessions().begin() as db:
+            actual = db.scalars(text("SELECT version_num FROM alembic_version")).all()
+        checks["database_schema"] = "ok" if expected and actual == [expected] else "mismatch"
+    except (RuntimeError, SQLAlchemyError):
+        checks["database_schema"] = "unavailable"
+    ready = all(status == "ok" for status in checks.values())
+    return JSONResponse({"ready": ready, "checks": checks}, status_code=200 if ready else 503)
+
+
 @app.post("/pilot/fixtures/{fixture}", dependencies=[Depends(require_operator)], status_code=202)
 def admit_fixture(fixture: Literal["clean", "finding"], idempotency_key: Annotated[UUID, Header()]):
+    if configured_snapshot() is None:
+        raise HTTPException(503, "Trusted Bandit snapshot is unavailable.")
     sessions = pilot_sessions()
     snapshot = fixture_snapshot(fixture)
     with sessions.begin() as db:
@@ -79,12 +98,9 @@ def admit_fixture(fixture: Literal["clean", "finding"], idempotency_key: Annotat
 
 @app.post("/pilot/reconcile", dependencies=[Depends(require_operator)])
 async def reconcile_pilot():
-    sessions = pilot_sessions()
-    recovered = await asyncio.to_thread(dispatch.reconcile, sessions)
-    published = await asyncio.to_thread(dispatch.dispatch, sessions, publish_event, limit=2)
-    cleaned = await cleanup(sessions)
-    logger.info("pilot reconciliation recovered=%s published=%s cleaned=%s", recovered, published, cleaned)
-    return {"recovered": recovered, "published": published, "cleaned": cleaned}
+    counts = await recover_pilot(pilot_sessions())
+    logger.info("pilot reconciliation recovered=%(recovered)s published=%(published)s cleaned=%(cleaned)s", counts)
+    return counts
 
 
 @app.get("/pilot/status", dependencies=[Depends(require_operator)])
@@ -93,6 +109,7 @@ def pilot_status():
     with sessions.begin() as db:
         active, oldest = db.execute(select(func.count(), func.min(Review.created_at)).where(
             Review.installation_id == INSTALLATION_ID,
+            Review.repo_id == REPO_ID,
             Review.executor == "hosted", Review.status.in_(("pending", "running")),
         )).one()
     return {"active": active, "oldest_active_at": oldest}
@@ -100,6 +117,6 @@ def pilot_status():
 
 @app.post("/pilot/reviews/{review_id}/cancel", dependencies=[Depends(require_operator)])
 def cancel_fixture(review_id: int):
-    accepted = dispatch.cancel(pilot_sessions(), review_id, installation_id=INSTALLATION_ID)
+    accepted = dispatch.cancel(pilot_sessions(), review_id, repository=PILOT_REPOSITORY)
     logger.info("pilot cancellation review_id=%s accepted=%s", review_id, accepted)
     return {"cancelled": accepted}

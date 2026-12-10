@@ -1,5 +1,52 @@
 # Production implementation status
 
+## Protected cloud qualification (BLOCKED)
+
+- **PASS locally.** Protected pilot admission requires a configured scanner
+  snapshot identifier. The authenticated `/pilot/ready` route compares the
+  staging database schema against the packaged Alembic head, `45bd197e0f83`.
+  Queue publication, claims, recovery, status, cancellation, and cleanup use
+  the synthetic installation and repository pair. Regression tests exercise
+  an unrelated review under the same installation.
+- **PARTIAL, unattended recovery.** The optional Vercel Schedules overlay
+  can send a private Queue message to the same bounded reconciliation service
+  used by the operator. It requires an explicit staging flag and the default
+  deployment has no schedule. Hobby beta documentation allows a 15-minute
+  cadence with a 15-minute jitter window and permits late or skipped runs.
+  Measure actual recovery under interruption and confirm account quota before
+  establishing a production recovery objective. If the measured timing or
+  failure behavior misses the required target, take that decision to the
+  requested architecture review. [Vercel Schedules](https://vercel.com/docs/schedules/concepts)
+- **PASS, local frontend packaging.** An explicit approved HTTP preview
+  origin generates the Vite staging configuration with a same-origin `/api`
+  rewrite and browser deep-link rules. Protected cross-project rewrite,
+  browser cookies, OAuth and CSRF behavior still require hosted evidence.
+- **PASS, local regression.** The full backend suite passed 658 tests with
+  zero skips and four existing collection warnings on Windows Python 3.11.9,
+  disposable PostgreSQL 18 and real local scanners. The frontend suite passed
+  277 tests and the `/api` Vite build and bundle secret scan passed. The locked
+  Linux Python 3.12.3 environments passed the HTTP preview and embedded Queue
+  SDK smoke tests, including dispatch of a synthetic schedule occurrence.
+  All nine CI shell blocks passed Bash syntax checks.
+- **FAIL, push-range secret gate.** The tracked tree is clean under native
+  Gitleaks 8.30.1 with strict default rules. Four historical matches are in the
+  range from the local `origin/HEAD` merge base to the candidate. Six matches
+  appear across all local refs. They are the same two candidate values copied
+  through three fixture paths, and neither matches the published AWS example.
+  Their source context suggests fixture use. Their origin and issuer status
+  remain unverified. Keep the history gate in place and obtain trustworthy
+  generator or issuer evidence before any exact historical remediation.
+  The previously removed literals remain absent from the release tree.
+  [AWS credential examples](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/MakingRequests.html)
+- **BLOCKED, hosted providers.** No authorized account access, confirmed
+  quota, or permission to create resources, deploy, run live migrations or
+  push was available. Vercel HTTP, Queues, Sandbox, Neon, and Pinecone all
+  require actual acceptance evidence. Hosted four-agent integration stays
+  gated on the protected pilot. No public intake, production webhook,
+  comment delivery or auto-fix traffic was enabled. Cloud cost was $0.
+  See [pilot qualification steps](VERCEL_SYNTHETIC_PILOT.md) and
+  [frontend and HTTP deployment steps](VERCEL_DEPLOYMENT.md).
+
 ## Phase 4 — Versioned standards and complete local reviews (partial)
 
 - Migration `45bd197e0f83` adds immutable standards source revisions and a

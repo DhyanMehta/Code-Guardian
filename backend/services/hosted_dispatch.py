@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 import uuid
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, true, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -39,7 +39,12 @@ def _clock(db: Session):
     return db.scalar(select(func.clock_timestamp()))
 
 
-def dispatch(sessions: sessionmaker, publish: Callable[[uuid.UUID], str | None], *, limit: int = 4) -> int:
+def _repository_scope(repository: tuple[int, int] | None):
+    return true() if repository is None else tuple_(Review.installation_id, Review.repo_id) == repository
+
+
+def dispatch(sessions: sessionmaker, publish: Callable[[uuid.UUID], str | None], *,
+             limit: int = 4, repository: tuple[int, int] | None = None) -> int:
     """Publish a bounded batch using the event UUID as the provider idempotency key."""
     sent = 0
     for _ in range(min(max(limit, 0), 8)):
@@ -48,6 +53,7 @@ def dispatch(sessions: sessionmaker, publish: Callable[[uuid.UUID], str | None],
             event = db.scalar(
                 select(ReviewOutbox).join(Review).where(
                     Review.executor == "hosted", Review.status == "pending",
+                    _repository_scope(repository),
                     Review.dispatch_generation == ReviewOutbox.generation,
                     ReviewOutbox.published_at.is_(None), ReviewOutbox.available_at <= now,
                     ReviewOutbox.publish_attempts < MAX_PUBLISH,
@@ -106,22 +112,21 @@ def _terminal(review: Review, now, status: str, summary: str) -> None:
 
 
 def claim(
-    sessions: sessionmaker, event_id: uuid.UUID, *, installation_id: int | None = None,
+    sessions: sessionmaker, event_id: uuid.UUID, *, repository: tuple[int, int] | None = None,
 ) -> ExecutionClaim | None:
     """Consume an event only once per generation. Recovery issues a new event."""
     try:
         with sessions.begin() as db:
             owner_query = (
                 select(Installation.id).join(Review).join(ReviewOutbox)
-                .where(ReviewOutbox.id == event_id, Review.executor == "hosted")
+                .where(ReviewOutbox.id == event_id, Review.executor == "hosted", _repository_scope(repository))
             )
-            if installation_id is not None:
-                owner_query = owner_query.where(Installation.id == installation_id)
             if db.scalar(owner_query.with_for_update(of=Installation)) is None:
                 return None
             review = db.scalar(select(Review).join(ReviewOutbox).where(
                 ReviewOutbox.id == event_id, Review.executor == "hosted",
                 Review.dispatch_generation == ReviewOutbox.generation,
+                _repository_scope(repository),
             ).with_for_update(of=Review))
             if review is None or review.status != "pending" or review.attempt >= MAX_ATTEMPTS:
                 return None
@@ -165,12 +170,14 @@ def remember_sandbox(sessions: sessionmaker, job: ExecutionClaim, name: str) -> 
         return True
 
 
-def abandoned_sandboxes(sessions: sessionmaker) -> list[tuple[uuid.UUID, str]]:
+def abandoned_sandboxes(sessions: sessionmaker, *,
+                        repository: tuple[int, int] | None = None) -> list[tuple[uuid.UUID, str]]:
     with sessions.begin() as db:
         now = _clock(db)
         rows = db.execute(
             select(ReviewOutbox.id, ReviewOutbox.sandbox_name).join(Review).where(
                 Review.executor == "hosted", ReviewOutbox.sandbox_name.is_not(None),
+                _repository_scope(repository),
                 ReviewOutbox.sandbox_cleanup_after <= now,
             ).order_by(ReviewOutbox.sandbox_cleanup_after)
             .limit(2).with_for_update(of=ReviewOutbox, skip_locked=True)
@@ -205,13 +212,12 @@ def finish(sessions: sessionmaker, job: ExecutionClaim, *, evidence: str | None)
         return True
 
 
-def cancel(sessions: sessionmaker, review_id: int, *, installation_id: int | None = None) -> bool:
+def cancel(sessions: sessionmaker, review_id: int, *, repository: tuple[int, int] | None = None) -> bool:
     with sessions.begin() as db:
         statement = select(Review).where(
             Review.id == review_id, Review.executor == "hosted", Review.status.in_(("pending", "running")),
+            _repository_scope(repository),
         )
-        if installation_id is not None:
-            statement = statement.where(Review.installation_id == installation_id)
         review = db.scalar(statement.with_for_update())
         if review is None:
             return False
@@ -219,12 +225,13 @@ def cancel(sessions: sessionmaker, review_id: int, *, installation_id: int | Non
         return True
 
 
-def reconcile(sessions: sessionmaker, *, limit: int = 8) -> int:
+def reconcile(sessions: sessionmaker, *, limit: int = 8, repository: tuple[int, int] | None = None) -> int:
     """Redrive expired attempts and lost deliveries, or record terminal exhaustion."""
     with sessions.begin() as db:
         now = _clock(db)
         rows = db.execute(select(Review, ReviewOutbox).join(ReviewOutbox).where(
             Review.executor == "hosted", Review.dispatch_generation == ReviewOutbox.generation,
+            _repository_scope(repository),
             or_(
                 (Review.status == "running") & (Review.execution_lease_until <= now),
                 (Review.status == "pending") & or_(

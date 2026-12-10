@@ -157,7 +157,15 @@ def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch)
     monkeypatch.setenv("HOSTED_PILOT_TOKEN", token)
     assert client.post("/pilot/reconcile").status_code == 401
     assert client.get("/pilot/status").status_code == 401
+    assert client.get("/pilot/ready").status_code == 401
     headers = {"authorization": f"Bearer {token}", "idempotency-key": str(uuid4())}
+    monkeypatch.setenv("HOSTED_PILOT_BANDIT_SNAPSHOT", "")
+    assert client.get("/pilot/ready", headers=headers).status_code == 503
+    assert client.post("/pilot/fixtures/finding", headers=headers).status_code == 503
+    monkeypatch.setenv("HOSTED_PILOT_BANDIT_SNAPSHOT", "snap_fixture")
+    assert client.get("/pilot/ready", headers=headers).json() == {
+        "ready": True, "checks": {"snapshot_configuration": "ok", "database_schema": "ok"},
+    }
     answer = client.post("/pilot/fixtures/finding", headers=headers)
     assert answer.status_code == 202, answer.text
     assert client.get("/pilot/status", headers=headers).json()["active"] == 1
@@ -171,7 +179,7 @@ def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch)
         sent.append(event_id)
         return None  # Accepted, with a deferred receipt.
 
-    monkeypatch.setattr(pilot_app, "publish_event", publisher)
+    monkeypatch.setattr(hosted_pilot, "publish_event", publisher)
     assert client.post("/pilot/reconcile", headers=headers).json()["published"] == 1
     assert len(sent) == 1
 
@@ -191,6 +199,32 @@ def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch)
         assert review.status == "completed" and review.attempt == 1
         assert review.delivery_status is None and review.autofix_status is None
         assert json.loads(review.hosted_evidence)["findings"][0]["rule_id"] == "B101"
+
+
+def test_pilot_cannot_publish_recover_claim_cancel_or_clean_other_repositories(pg):
+    from backend.services.hosted_pilot import INSTALLATION_ID, PILOT_REPOSITORY
+
+    _, sessions, _ = pg
+    with sessions.begin() as db:
+        db.add(Installation(id=INSTALLATION_ID, account_login="synthetic"))
+        db.flush()
+        other_review, other_event = enqueue_hosted_review(
+            db, installation_id=INSTALLATION_ID, repo_id=83, repo_full_name="fixture/other",
+            pr_number=1, head_sha="a" * 40, base_sha="b" * 40, request_key="other",
+        )
+    assert dispatch.dispatch(sessions, lambda _: pytest.fail("out-of-scope publish"), repository=PILOT_REPOSITORY) == 0
+    assert dispatch.claim(sessions, other_event, repository=PILOT_REPOSITORY) is None
+    assert not dispatch.cancel(sessions, other_review, repository=PILOT_REPOSITORY)
+    unrelated = dispatch.claim(sessions, other_event)
+    assert dispatch.remember_sandbox(sessions, unrelated, "other-guest")
+    with sessions.begin() as db:
+        expired(db, Review, other_review, execution_lease_until=timedelta(seconds=1))
+        expired(db, ReviewOutbox, other_event, sandbox_cleanup_after=timedelta(seconds=1))
+    assert dispatch.reconcile(sessions, repository=PILOT_REPOSITORY) == 0
+    assert dispatch.abandoned_sandboxes(sessions, repository=PILOT_REPOSITORY) == []
+    with sessions() as db:
+        assert db.get(Review, other_review).status == "running"
+        assert db.get(ReviewOutbox, other_event).sandbox_name == "other-guest"
 
 
 def test_abandoned_guest_cleanup_is_bounded_and_retriable(pg):

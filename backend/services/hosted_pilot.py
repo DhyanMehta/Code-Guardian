@@ -5,6 +5,7 @@ from datetime import timedelta
 import hashlib
 import json
 import os
+import re
 from functools import lru_cache
 from uuid import UUID
 
@@ -17,8 +18,12 @@ from backend.tools.results import ScannerExecutionError, ScannerOutputError
 from backend.tools.sandbox_evidence import BanditSnapshot, SCHEMA_VERSION
 
 TOPIC = "codeguardian-bandit-pilot"
+RECOVERY_TOPIC = "codeguardian-pilot-recovery"
+RECOVERY_SCHEDULE = "codeguardian-pilot-recovery"
+RECOVERY_EXPRESSION = "*/15 * * * *"
 INSTALLATION_ID = 2_147_000_000
 REPO_ID = 2_147_000_001
+PILOT_REPOSITORY = (INSTALLATION_ID, REPO_ID)
 BASE_SHA = "0" * 40
 FIXTURES = {
     "clean": b"def fixture():\n    return 1\n",
@@ -44,6 +49,11 @@ def pilot_sessions() -> sessionmaker:
     return _sessions(database_url)
 
 
+def configured_snapshot() -> str | None:
+    value = os.environ.get("HOSTED_PILOT_BANDIT_SNAPSHOT", "")
+    return value if re.fullmatch(r"snap_[A-Za-z0-9_-]{1,120}", value) else None
+
+
 def publish_event(event_id: UUID) -> str | None:
     from vercel.queue import send
 
@@ -63,7 +73,7 @@ def publish_event(event_id: UUID) -> str | None:
 
 
 async def consume(sessions: sessionmaker, event_id: UUID, *, snapshot_id: str, scanner=vercel_bandit.scan):
-    job = await asyncio.to_thread(dispatch.claim, sessions, event_id, installation_id=INSTALLATION_ID)
+    job = await asyncio.to_thread(dispatch.claim, sessions, event_id, repository=PILOT_REPOSITORY)
     if job is None:
         return
     snapshots = [fixture_snapshot(key) for key in FIXTURES]
@@ -104,7 +114,7 @@ async def consume(sessions: sessionmaker, event_id: UUID, *, snapshot_id: str, s
 
 async def cleanup(sessions: sessionmaker) -> int:
     cleaned = 0
-    for event_id, name in await asyncio.to_thread(dispatch.abandoned_sandboxes, sessions):
+    for event_id, name in await asyncio.to_thread(dispatch.abandoned_sandboxes, sessions, repository=PILOT_REPOSITORY):
         try:
             await vercel_bandit.destroy_guest(event_id, name)
         except Exception:
@@ -113,3 +123,9 @@ async def cleanup(sessions: sessionmaker) -> int:
         await asyncio.to_thread(dispatch.mark_sandbox_destroyed, sessions, event_id, name)
         cleaned += 1
     return cleaned
+
+
+async def recover_pilot(sessions: sessionmaker) -> dict[str, int]:
+    recovered = await asyncio.to_thread(dispatch.reconcile, sessions, repository=PILOT_REPOSITORY)
+    published = await asyncio.to_thread(dispatch.dispatch, sessions, publish_event, limit=2, repository=PILOT_REPOSITORY)
+    return {"recovered": recovered, "published": published, "cleaned": await cleanup(sessions)}
