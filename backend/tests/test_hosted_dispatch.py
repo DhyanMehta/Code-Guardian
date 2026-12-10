@@ -139,7 +139,7 @@ def test_lost_delivery_and_publish_failures_are_reconciled(pg):
 def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch):
     import asyncio
     import json
-    from uuid import uuid4
+    from uuid import UUID, uuid4
 
     from fastapi.testclient import TestClient
 
@@ -153,6 +153,9 @@ def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch)
     client = TestClient(pilot_app.app)
     assert client.post("/pilot/reconcile").status_code == 503
     monkeypatch.setenv("HOSTED_PILOT_ENABLED", "1")
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_ENV", "preview")
+    monkeypatch.setenv("VERCEL_TARGET_ENV", "preview")
     token = "test-only-operator-credential-not-for-production"
     monkeypatch.setenv("HOSTED_PILOT_TOKEN", token)
     assert client.post("/pilot/reconcile").status_code == 401
@@ -174,6 +177,10 @@ def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch)
     assert client.post("/pilot/fixtures/customer", headers=headers).status_code == 422
 
     sent = []
+    event_id = UUID(answer.json()["event_id"])
+    with sessions.begin() as db:
+        db.get(ReviewOutbox, event_id).publish_failure = "rate_limited"
+    assert client.get("/pilot/status", headers=headers).json()["queue_rate_limited"] == 1
 
     def publisher(event_id):
         sent.append(event_id)
@@ -193,12 +200,101 @@ def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch)
     asyncio.run(hosted_pilot.consume(sessions, sent[0], snapshot_id="snap_fixture", scanner=scanner))
     asyncio.run(hosted_pilot.consume(sessions, sent[0], snapshot_id="snap_fixture", scanner=scanner))
     assert len(scans) == 1
-    assert client.get("/pilot/status", headers=headers).json() == {"active": 0, "oldest_active_at": None}
+    assert client.get("/pilot/status", headers=headers).json() == {
+        "active": 0, "oldest_active_at": None, "queue_rate_limited": 0,
+    }
     with sessions() as db:
         review = db.get(Review, answer.json()["review_id"])
         assert review.status == "completed" and review.attempt == 1
         assert review.delivery_status is None and review.autofix_status is None
         assert json.loads(review.hosted_evidence)["findings"][0]["rule_id"] == "B101"
+
+
+@pytest.mark.parametrize("environment, target", [("production", "production"), ("preview", "production"), ("", "")])
+def test_pilot_rejects_non_preview_deployments_before_opening_database(monkeypatch, environment, target):
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from backend import pilot_app
+
+    token = "test-only-operator-credential-not-for-production"
+    monkeypatch.setenv("HOSTED_PILOT_ENABLED", "1")
+    monkeypatch.setenv("HOSTED_PILOT_TOKEN", token)
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setenv("VERCEL_ENV", environment)
+    monkeypatch.setenv("VERCEL_TARGET_ENV", target)
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: pytest.fail("Disabled pilot accessed database"))
+    headers = {"authorization": f"Bearer {token}", "idempotency-key": str(uuid4())}
+    client = TestClient(pilot_app.app)
+    for method, path in (("GET", "/pilot/ready"), ("POST", "/pilot/fixtures/clean"),
+                         ("POST", "/pilot/reconcile"), ("POST", "/pilot/reviews/1/cancel")):
+        assert client.request(method, path, headers=headers).status_code == 503
+
+
+def test_queue_rate_limit_is_visible_and_bounded(pg):
+    _, sessions, _ = pg
+    _, event_id = admit(sessions)
+    _, other_event = admit(sessions, key="other-new-event")
+    with sessions.begin() as db:
+        expired(db, ReviewOutbox, event_id, available_at=timedelta(minutes=1))
+    calls = []
+
+    def throttled(event):
+        calls.append(event)
+        raise dispatch.PublishRateLimited()
+
+    for attempt in range(1, dispatch.MAX_PUBLISH + 1):
+        assert dispatch.dispatch(sessions, throttled, limit=2) == 0
+        with sessions.begin() as db:
+            event = db.get(ReviewOutbox, event_id)
+            assert event.publish_attempts == attempt
+            if attempt < dispatch.MAX_PUBLISH:
+                assert event.publish_failure == "rate_limited"
+                expired(db, ReviewOutbox, event_id, available_at=timedelta(minutes=1))
+            else:
+                assert event.publish_failure == "rate_limited_exhausted"
+            assert db.get(ReviewOutbox, other_event).publish_attempts == 0
+    assert calls == [event_id] * dispatch.MAX_PUBLISH
+    assert dispatch.reconcile(sessions) == 1
+
+
+def test_overlapping_pilot_recoveries_share_the_publication_lease(pg, monkeypatch):
+    import asyncio
+    from threading import Event
+    from backend.services import hosted_pilot
+
+    _, sessions, _ = pg
+    installation_id, repo_id = hosted_pilot.PILOT_REPOSITORY
+    with sessions.begin() as db:
+        db.add(Installation(id=installation_id, account_login="fixture"))
+        db.flush()
+        _, event_id = enqueue_hosted_review(
+            db, installation_id=installation_id, repo_id=repo_id, repo_full_name="fixture/pilot",
+            pr_number=1, head_sha="a" * 40, base_sha="b" * 40, request_key="stranded",
+        )
+    entered, release = Event(), Event()
+    sent = []
+
+    def publish(event):
+        sent.append(event)
+        entered.set()
+        if not release.wait(timeout=5):
+            raise TimeoutError("Fixture sender was not released.")
+        return "fixture-receipt"
+
+    monkeypatch.setattr(hosted_pilot, "publish_event", publish)
+
+    async def overlap():
+        initial = asyncio.create_task(hosted_pilot.recover_pilot(sessions))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert (await hosted_pilot.recover_pilot(sessions))["published"] == 0
+        finally:
+            release.set()
+        assert (await initial)["published"] == 1
+        assert (await hosted_pilot.recover_pilot(sessions))["published"] == 0
+
+    asyncio.run(overlap())
+    assert sent == [event_id]
 
 
 def test_pilot_cannot_publish_recover_claim_cancel_or_clean_other_repositories(pg):

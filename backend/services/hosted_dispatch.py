@@ -17,11 +17,16 @@ MAX_ATTEMPTS = 2
 PUBLISH_LEASE = timedelta(seconds=30)
 EXECUTION_LEASE = timedelta(seconds=120)
 DELIVERY_GRACE = timedelta(minutes=10)
-_TERMINAL_PUBLISH = {"terminal", "exhausted"}
+_TERMINAL_PUBLISH = {"terminal", "exhausted", "rate_limited_exhausted"}
+RATE_LIMITED_PUBLICATION = ("rate_limited", "rate_limited_exhausted")
 
 
 class PublishRejected(Exception):
     """The publisher definitively rejected this event."""
+
+
+class PublishRateLimited(Exception):
+    """The provider rejected publication with HTTP 429."""
 
 
 @dataclass(frozen=True)
@@ -57,7 +62,7 @@ def dispatch(sessions: sessionmaker, publish: Callable[[uuid.UUID], str | None],
                     Review.dispatch_generation == ReviewOutbox.generation,
                     ReviewOutbox.published_at.is_(None), ReviewOutbox.available_at <= now,
                     ReviewOutbox.publish_attempts < MAX_PUBLISH,
-                    or_(ReviewOutbox.publish_failure.is_(None), ReviewOutbox.publish_failure == "retryable"),
+                    or_(ReviewOutbox.publish_failure.is_(None), ReviewOutbox.publish_failure.in_(("retryable", "rate_limited"))),
                     or_(ReviewOutbox.publish_lease_until.is_(None), ReviewOutbox.publish_lease_until <= now),
                 ).order_by(ReviewOutbox.available_at, ReviewOutbox.id)
                 .limit(1).with_for_update(of=ReviewOutbox, skip_locked=True)
@@ -77,6 +82,8 @@ def dispatch(sessions: sessionmaker, publish: Callable[[uuid.UUID], str | None],
                 raise RuntimeError("Invalid publication receipt.")
         except PublishRejected:
             failure = "terminal"
+        except PublishRateLimited:
+            failure = "rate_limited_exhausted" if attempt == MAX_PUBLISH else "rate_limited"
         except Exception:
             # Timeout, quota, or an uncertain receipt can follow successful publication.
             failure = "exhausted" if attempt == MAX_PUBLISH else "retryable"
@@ -92,6 +99,8 @@ def dispatch(sessions: sessionmaker, publish: Callable[[uuid.UUID], str | None],
                 message_id=message_id if failure is None else None,
             )).rowcount
             sent += int(bool(changed) and failure is None)
+        if failure in RATE_LIMITED_PUBLICATION:
+            break
     return sent
 
 

@@ -14,15 +14,17 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.db.models import Installation, Review
+from backend.db.models import Installation, Review, ReviewOutbox
 from backend.services import hosted_dispatch as dispatch
 from backend.services.hosted_pilot import (
     BASE_SHA,
     INSTALLATION_ID,
     PILOT_REPOSITORY,
+    PilotConfigurationError,
     REPO_ID,
     configured_snapshot,
     fixture_snapshot,
+    pilot_enabled,
     pilot_sessions,
     recover_pilot,
 )
@@ -34,6 +36,7 @@ logger = logging.getLogger(__name__)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 
+@app.exception_handler(PilotConfigurationError)
 @app.exception_handler(SQLAlchemyError)
 async def unavailable_database(_request, exc):
     logger.warning("Pilot database operation failed (%s).", type(exc).__name__)
@@ -42,7 +45,7 @@ async def unavailable_database(_request, exc):
 
 def require_operator(authorization: Annotated[str, Header()] = "") -> None:
     token = os.environ.get("HOSTED_PILOT_TOKEN", "")
-    if os.environ.get("HOSTED_PILOT_ENABLED") != "1" or len(token) < 32:
+    if not pilot_enabled() or len(token) < 32:
         raise HTTPException(503, "Synthetic pilot is disabled.")
     if not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
         raise HTTPException(401, "Pilot operator credentials required.")
@@ -106,13 +109,16 @@ async def reconcile_pilot():
 @app.get("/pilot/status", dependencies=[Depends(require_operator)])
 def pilot_status():
     sessions = pilot_sessions()
+    scoped = (Review.installation_id == INSTALLATION_ID, Review.repo_id == REPO_ID, Review.executor == "hosted")
     with sessions.begin() as db:
         active, oldest = db.execute(select(func.count(), func.min(Review.created_at)).where(
-            Review.installation_id == INSTALLATION_ID,
-            Review.repo_id == REPO_ID,
-            Review.executor == "hosted", Review.status.in_(("pending", "running")),
+            *scoped, Review.status.in_(("pending", "running")),
         )).one()
-    return {"active": active, "oldest_active_at": oldest}
+        rate_limited = db.scalar(select(func.count()).select_from(ReviewOutbox).join(Review).where(
+            *scoped, Review.dispatch_generation == ReviewOutbox.generation,
+            ReviewOutbox.publish_failure.in_(dispatch.RATE_LIMITED_PUBLICATION),
+        ))
+    return {"active": active, "oldest_active_at": oldest, "queue_rate_limited": rate_limited}
 
 
 @app.post("/pilot/reviews/{review_id}/cancel", dependencies=[Depends(require_operator)])

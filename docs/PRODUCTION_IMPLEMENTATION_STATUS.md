@@ -1,5 +1,36 @@
 # Production implementation status
 
+## Sanitized publication candidate
+
+- The release candidate uses a clean ancestry and is verified separately
+  from the original release range. CG-HIST-01 and CG-HIST-02 remain open
+  for the previously published refs. See the
+  [owner procedure](RELEASE_SECRET_DISPOSITION.md).
+- **PASS, local secret gate regression.** The first-push CI path compares
+  against the default-branch merge base and scans all reachable candidate
+  commits if no comparison is available. Gitleaks 8.30.1 rejects a newly
+  generated fixture in a previously affected path in directory, staged and
+  commit-range modes. The workflow retains strict default rules and an empty
+  ignore file.
+- **PASS, local protected staging controls.** The API and Queue consumers
+  fail closed outside Vercel Preview. The default pilot registers one scanner
+  subscriber. The optional overlay registers scheduled recovery separately.
+  The operator status reports scoped Queue 429 counts, and a throttled batch
+  stops publishing until a later attempt. The local tests exercised overlapping
+  recovery calls, shared publication leases, and bounded retry handling.
+- **PASS, local regressions.** Windows Python 3.11.9 with disposable PostgreSQL
+  18 and real scanners passed 663 backend tests, zero skips, and four existing
+  collection warnings. The Vite build and 277 frontend tests passed in the same
+  shell with the staging `/api` environment. The separate Vitest configuration
+  kept unit fixtures deterministic. Linux Python 3.12.3 passed the locked
+  HTTP and embedded Queue checks. Alembic head remains `45bd197e0f83`.
+- **BLOCKED, protected and public deployment.** Track the open legacy incidents separately
+  and authorize the disposable Vercel Hobby and Neon Free proof before cloud
+  operations. The [two-fixture runbook](VERCEL_SYNTHETIC_PILOT.md) documents
+  quota and rollback. [Pinecone](PINECONE_SYNTHETIC_ACCEPTANCE.md) uses a
+  separately authorized synthetic test. Actual Queue, Sandbox, Neon, Pinecone
+  and Schedules enforcement remain unverified. No cloud resources were used.
+
 ## Protected cloud qualification (BLOCKED)
 
 - **PASS locally.** Protected pilot admission requires a configured scanner

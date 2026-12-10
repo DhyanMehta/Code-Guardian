@@ -42,10 +42,23 @@ def _sessions(database_url: str) -> sessionmaker:
     return sessionmaker(bind=create_application_engine(database_url))
 
 
+class PilotConfigurationError(RuntimeError):
+    """The protected preview was not configured for this deployment."""
+
+
+def pilot_enabled() -> bool:
+    return (
+        os.environ.get("HOSTED_PILOT_ENABLED") == "1"
+        and os.environ.get("VERCEL") == "1"
+        and os.environ.get("VERCEL_ENV") == "preview"
+        and os.environ.get("VERCEL_TARGET_ENV") == "preview"
+    )
+
+
 def pilot_sessions() -> sessionmaker:
     database_url = os.environ.get("HOSTED_PILOT_DATABASE_URL")
-    if os.environ.get("HOSTED_PILOT_ENABLED") != "1" or not database_url:
-        raise RuntimeError("Synthetic pilot is disabled or missing its dedicated database.")
+    if not pilot_enabled() or not database_url:
+        raise PilotConfigurationError("Synthetic pilot database is unavailable.")
     return _sessions(database_url)
 
 
@@ -65,7 +78,10 @@ def publish_event(event_id: UUID) -> str | None:
                     idempotency_key=str(event_id), retention=timedelta(minutes=30),
                 )
         except Exception as exc:
-            if getattr(exc, "status_code", None) in {400, 401, 403, 404, 413, 422}:
+            status = getattr(exc, "status_code", None)
+            if status == 429:
+                raise dispatch.PublishRateLimited() from None
+            if status in {400, 401, 403, 404, 413, 422}:
                 raise dispatch.PublishRejected() from None
             raise RuntimeError("Queue publication was not confirmed.") from None
 
