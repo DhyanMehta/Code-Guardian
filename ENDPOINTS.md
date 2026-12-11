@@ -84,29 +84,29 @@ These updates supersede older session descriptions below. See
   Returns 201 with branch name and applied/skipped counts. Returns 422 for fork PRs,
   409 if already pending, 400 if no fixable findings. **[implemented — Session 5]**
 - `POST /reviews/{id}/autofix/approve` — record explicit human approval for the
-  auto-fix branch. Requires `{"approved_by": "username"}` in body. **[implemented — Session 5]**
+  auto-fix branch. Approval identity comes from the authenticated session. **[implemented — Session 5]**
 - `POST /reviews/{id}/autofix/reject` — reject the auto-fix branch. **[implemented — Session 5]**
 
-## Authentication & User Session (Session 8)
-- `GET /auth/github/login` — returns the GitHub OAuth authorization URL (`{url, state}`) for dashboard login. **[implemented — Session 8]**
-- `POST /auth/github/callback` — exchanges the OAuth authorization code with GitHub for a user access token, queries user identity and installations live, upserts `users` (without storing user access tokens), syncs `user_installations` links, and returns an HS256 session JWT (`{token, token_type, user}`). **[implemented — Session 8]**
-- `GET /auth/me` — returns profile and linked active installations for the authenticated user (`Authorization: Bearer <jwt>`). **[implemented — Session 8]**
-- `POST /auth/logout` — acknowledges client-side session discard. **[implemented — Session 8]**
+## Authentication and user session
 
-## Installations & Repository Discovery (Session 8)
-- `GET /installations` — list installations linked to the currently authenticated user. Requires Bearer token. **[implemented — Session 8]**
-- `GET /installations/{id}/repos` — live query to GitHub's `GET /installation/repositories` using the scoped installation access token. Verifies user access and returns accessible repositories. **[implemented — Session 8]**
-- `GET /installations/{id}/repos/{owner}/{repo}/pulls` — list pull requests for a repository accessible to the installation. Query param: `state` (open/closed/all, default open). Requires Bearer token. **[implemented — Session 8]**
+- `GET /auth/github/login` returns the GitHub authorization URL and sets a short-lived HttpOnly state cookie.
+- `POST /auth/github/callback` validates state, exchanges the authorization code, verifies the complete installation inventory, and stores GitHub user credentials encrypted. It returns the user object and sets the HttpOnly, SameSite=Lax session cookie. HTTPS deployments require secure cookies. The response body contains no session or provider token.
+- `GET /auth/me` uses the session cookie and returns the current profile and linked installations.
+- `POST /auth/installations/refresh` reconciles a verified complete GitHub inventory. An incomplete response or unavailable role verification leaves the previous links and roles intact.
+- `POST /auth/logout` revokes existing sessions and clears the session cookie.
 
----
-Update this file whenever a route is added, changed, or promoted from planned to implemented.
+## Installations and repository discovery
+
+- `GET /installations` lists installations linked to the signed-in user.
+- `GET /installations/{id}/repos` uses live user-scoped GitHub access to list the permitted repositories.
+- `GET /installations/{id}/repos/{owner}/{repo}/pulls` lists pull requests using live user authorization.
+- `POST /installations/{id}/repos/{owner}/{repo}/pulls/{number}/review` requires a UUID `Idempotency-Key` header and current repository write access. A retry with the same actor, installation, immutable repository ID and key returns the original review ID even if the PR head moved. Using that key for another PR in the same scope returns 409. Send a new key for an intentional rerun. This route uses the local executor and remains disabled in HTTP Preview.
+- GitHub quota exhaustion returns HTTP 429 with a validated `Retry-After` value in seconds. GitHub permission denial and expired authorization retain their distinct 403 and 401 responses.
 
 ## CORS
-The dashboard runs on a separate dev-server origin, so `CORSMiddleware` is enabled
-with an explicit origin list from `CORS_ALLOWED_ORIGINS` (default
-`http://localhost:5173,http://127.0.0.1:5173`), methods `GET`/`POST`/`OPTIONS`,
-`allow_headers=["Content-Type", "Authorization"]`, and credentials disabled.
-Never `*`: these endpoints create branches and record human approvals. **[extended Session 8]**
+
+The dashboard sends credentials and uses an explicit origin allowlist. Hosted frontend requests use same-origin `/api`. Browser mutations enforce the configured origins. The API allows the `Idempotency-Key` request header and exposes `Retry-After` to authorized cross-origin browser clients.
+
 # Frontend flow additions (2026-10-09)
 
 - `GET /auth/installation-url` (authenticated): `{url:string}`. GitHub App installer URL from `GITHUB_APP_SLUG` or known app metadata; explicit 503 if unavailable.

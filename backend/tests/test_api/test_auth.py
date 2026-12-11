@@ -63,7 +63,7 @@ def test_oauth_state_replayed_rejected(client: TestClient) -> None:
     # A successful call consumes and invalidates the state cookie
     fake_token_resp = MagicMock(status_code=200, json=lambda: {"access_token": "gho_token"})
     fake_user_resp = MagicMock(status_code=200, json=lambda: {"id": 1111, "login": "replayuser"})
-    fake_inst_resp = MagicMock(status_code=200, json=lambda: {"installations": []})
+    fake_inst_resp = MagicMock(status_code=200, json=lambda: {"total_count": 0, "installations": []})
 
     mock_client = MagicMock()
     mock_client.post.return_value = fake_token_resp
@@ -110,6 +110,7 @@ def test_github_callback_exchanges_code_and_creates_user_without_token_storage(c
     fake_inst_resp = MagicMock(
         status_code=200,
         json=lambda: {
+            "total_count": 1,
             "installations": [
                 {
                     "id": 998877,

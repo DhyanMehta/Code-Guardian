@@ -48,6 +48,8 @@ class Review(Base):
     __tablename__ = "reviews"
     __table_args__ = (
         UniqueConstraint("installation_id", "repo_id", "request_key", name="uq_hosted_review_request"),
+        UniqueConstraint("requested_by", "installation_id", "repo_id", "manual_request_key",
+                         name="uq_manual_review_request"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -56,6 +58,7 @@ class Review(Base):
     executor: Mapped[str] = mapped_column(String(16), default="local", server_default="local")
     repo_id: Mapped[int | None] = mapped_column(BigInteger)
     request_key: Mapped[str | None] = mapped_column(String(128))
+    manual_request_key: Mapped[str | None] = mapped_column(String(36))
     dispatch_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     execution_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     hosted_evidence: Mapped[str | None] = mapped_column(Text)

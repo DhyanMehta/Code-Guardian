@@ -10,8 +10,8 @@ export function useWrite(key: string) {
   const get = useCallback(() => states.get(key) ?? initial, [key]);
   const state = useSyncExternalStore(subscribe, get);
   const reconcile = useCallback(() => { if (!states.get(key)?.busy) publish(key, initial); }, [key]);
-  const run = useCallback(async <T,>(operation: () => Promise<T>, settled: () => void): Promise<T | undefined> => {
-    if (states.get(key)?.busy || states.get(key)?.uncertain) return;
+  const run = useCallback(async <T,>(operation: () => Promise<T>, settled: () => void, retryUncertain = false): Promise<T | undefined> => {
+    if (states.get(key)?.busy || (states.get(key)?.uncertain && !retryUncertain)) return;
     const pending = { busy: true, uncertain: false };
     publish(key, pending);
     let result: T;

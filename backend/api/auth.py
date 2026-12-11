@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 from backend.config import get_settings
 from backend.db.database import get_db
 from backend.db.models import Installation, User, UserInstallation
-from backend.services.authorization import store_tokens, is_manager
+from backend.services.authorization import github_read, store_tokens, is_manager
 
 logger = logging.getLogger(__name__)
 
@@ -192,69 +192,36 @@ def github_callback(
 
     try:
         with httpx.Client(timeout=15) as client:
-            token_resp = client.post(
-                token_url,
-                json=token_payload,
-                headers={"Accept": "application/json"},
-            )
+            token_resp = client.post(token_url, json=token_payload, headers={"Accept": "application/json"})
             token_resp.raise_for_status()
             token_data = token_resp.json()
-    except Exception as exc:
-        logger.error("Failed to reach GitHub for token exchange: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"GitHub token exchange request failed: {exc}",
-        ) from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("GitHub OAuth exchange failed (%s).", type(exc).__name__)
+        raise HTTPException(502, "GitHub token exchange is unavailable.") from None
 
+    if not isinstance(token_data, dict):
+        raise HTTPException(502, "Invalid GitHub token response.")
     user_token = token_data.get("access_token")
-    if not user_token:
-        error_msg = token_data.get("error_description") or token_data.get("error") or "No access token returned"
-        logger.warning("GitHub OAuth token exchange failed: %s", error_msg)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"GitHub OAuth error: {error_msg}",
+    if not isinstance(user_token, str) or not user_token:
+        raise HTTPException(400, "GitHub did not authorize sign-in.")
+    if ("refresh_token" in token_data and not isinstance(token_data["refresh_token"], str)
+        or "expires_in" in token_data and (
+            type(token_data["expires_in"]) is not int or not 0 < token_data["expires_in"] <= 31536000
+        )):
+        raise HTTPException(502, "Invalid GitHub token response.")
+
+    with httpx.Client(timeout=15) as client:
+        gh_user = github_read(client, user_token, "/user")
+        if (not isinstance(gh_user, dict) or type(gh_user.get("id")) is not int
+            or not 0 < gh_user["id"] <= 2147483647
+            or not isinstance(gh_user.get("login"), str) or not 0 < len(gh_user["login"]) <= 255
+            or gh_user.get("avatar_url") is not None and (
+                not isinstance(gh_user["avatar_url"], str) or len(gh_user["avatar_url"]) > 1024
+            )):
+            raise HTTPException(502, "Invalid GitHub user identity.")
+        installations_data = _installation_inventory(
+            lambda params: github_read(client, user_token, "/user/installations", params=params)
         )
-
-    # Step 2: Fetch user profile
-    gh_headers = {
-        "Authorization": f"Bearer {user_token}",
-        "Accept": "application/vnd.github+json",
-    }
-    try:
-        with httpx.Client(timeout=15) as client:
-            user_resp = client.get("https://api.github.com/user", headers=gh_headers)
-            if user_resp.status_code != 200:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"Failed to fetch GitHub user profile: {user_resp.text}",
-                )
-            gh_user = user_resp.json()
-
-            # Step 3: Fetch accessible installations for this user
-            inst_resp = client.get(
-                "https://api.github.com/user/installations", headers=gh_headers
-            )
-            inst_resp.raise_for_status()
-            installations_data = inst_resp.json().get("installations", [])
-            page = 1
-            while len(installations_data) < inst_resp.json().get("total_count", len(installations_data)):
-                page += 1
-                if page > 100:
-                    raise HTTPException(502, "Too many installation pages.")
-                next_resp = client.get("https://api.github.com/user/installations", headers=gh_headers, params={"page": page})
-                next_resp.raise_for_status()
-                batch = next_resp.json().get("installations", [])
-                if not batch:
-                    raise HTTPException(502, "Incomplete installation response.")
-                installations_data.extend(batch)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.error("Failed to query GitHub user API: %s", exc)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"GitHub API query failed: {exc}",
-        ) from exc
 
     # Step 4: Upsert user and encrypted, user-scoped GitHub credentials.
     github_user_id = gh_user["id"]
@@ -278,10 +245,13 @@ def github_callback(
         user.avatar_url = avatar_url
         user.last_login_at = _utcnow()
 
-    store_tokens(user, token_data)
-    db.flush()
-
-    active_inst_ids = _sync_installations(db, user, user_token, installations_data)
+    try:
+        store_tokens(user, token_data)
+        db.flush()
+        active_inst_ids = _sync_installations(db, user, user_token, installations_data)
+    except Exception:
+        db.rollback()
+        raise
 
     # Step 5: Issue session JWT
     now = _utcnow()
@@ -320,6 +290,39 @@ def github_callback(
             "avatar_url": user.avatar_url,
         },
     }
+
+
+def _installation_inventory(fetch_page) -> list[dict]:
+    items = []
+    seen = set()
+    total = None
+    for page in range(1, 101):
+        data = fetch_page({"per_page": 100, "page": page})
+        batch = data.get("installations") if isinstance(data, dict) else None
+        count = data.get("total_count") if isinstance(data, dict) else None
+        if (not isinstance(batch, list) or len(batch) > 100
+            or type(count) is not int or not 0 <= count <= 10000
+            or total is not None and count != total
+            or len(items) + len(batch) > count):
+            raise HTTPException(502, "Invalid installation inventory from GitHub.")
+        total = count
+        for item in batch:
+            if (not isinstance(item, dict) or type(item.get("id")) is not int
+                or not 0 < item["id"] <= 2147483647 or item["id"] in seen
+                or not isinstance(item.get("account"), dict)):
+                raise HTTPException(502, "Invalid installation metadata from GitHub.")
+            account = item["account"]
+            for value, maximum in ((account.get("login"), 255), (account.get("type"), 32),
+                                   (item.get("app_slug", ""), 255), (item.get("repository_selection", "selected"), 32)):
+                if not isinstance(value, str) or len(value) > maximum:
+                    raise HTTPException(502, "Invalid installation metadata from GitHub.")
+            seen.add(item["id"])
+        items.extend(batch)
+        if len(items) == total:
+            return items
+        if not batch:
+            break
+    raise HTTPException(502, "Incomplete installation inventory from GitHub.")
 
 
 def _sync_installations(db: Session, user: User, token: str, installations_data: list[dict]) -> set[int]:
@@ -441,20 +444,7 @@ def refresh_installations(current_user: User = Depends(get_current_user), db: Se
     """Reconcile access from GitHub, never from setup-URL query parameters."""
     from backend.services.authorization import user_token, github_json
     token = user_token(current_user)
-    items = []
-    for page in range(1, 101):
-        data = github_json(token, "/user/installations", params={"per_page": 100, "page": page})
-        batch = data.get("installations") if isinstance(data, dict) else None
-        if not isinstance(batch, list):
-            raise HTTPException(502, "Invalid installation response from GitHub.")
-        items.extend(batch)
-        total = data.get("total_count")
-        if (isinstance(total, int) and len(items) >= total) or (total is None and len(batch) < 100):
-            break
-        if not batch:
-            raise HTTPException(502, "Incomplete installation response from GitHub. Access was not changed.")
-    else:
-        raise HTTPException(502, "Too many installation pages. Access was not changed.")
+    items = _installation_inventory(lambda params: github_json(token, "/user/installations", params=params))
     try:
         _sync_installations(db, current_user, token, items)
     except HTTPException:

@@ -440,3 +440,62 @@ def test_report_delivery_reconciles_existing_comment_and_skips_stale_head(pg):
             assert review.delivery_status == "posted"
             assert review.comment_id == "123"
             pr.create_issue_comment.assert_not_called()
+
+
+@pytest.mark.parametrize("revisions, expected", [
+    (("head",), 200), ((), 503), (("45bd197e0f83",), 503), (("future",), 503),
+    (("head", "future"), 503), (("future", "head"), 503),
+])
+def test_packaged_schema_readiness_in_both_modes(pg, monkeypatch, revisions, expected):
+    from alembic.script import ScriptDirectory
+    from backend.api.health import readiness
+    from backend import pilot_app
+
+    engine, factory, cfg = pg
+    head = ScriptDirectory.from_config(cfg).get_current_head()
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM alembic_version"))
+        for revision in revisions:
+            conn.execute(text("INSERT INTO alembic_version VALUES (:revision)"),
+                         {"revision": head if revision == "head" else revision})
+    monkeypatch.setattr(pilot_app, "configured_snapshot", lambda: "fixture")
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: factory)
+    monkeypatch.setattr("backend.api.health.get_settings", lambda: SimpleNamespace(
+        cookie_secure=True, require=lambda key: get_settings().token_encryption_key,
+    ))
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(http_preview=True)))
+    assert readiness(req).status_code == expected
+    assert pilot_app.pilot_ready().status_code == expected
+
+
+def test_concurrent_manual_review_admission_is_scoped_and_separate_from_outbox(pg):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from backend.db.models import User
+    from backend.services.review_service import ManualReviewConflict
+
+    _, factory, _ = pg
+    with factory.begin() as db:
+        db.add_all([Installation(id=1, account_login="one"), Installation(id=2, account_login="two"),
+                    User(id=1, github_user_id=11, github_login="actor")])
+    args = dict(repo_full_name="fixture/repo", repo_id=22, pr_number=3, head_sha="a"*40,
+                requested_by=1, installation_id=1, manual_request_key="sample")
+    barrier = Barrier(2)
+
+    def admit():
+        with factory() as db:
+            barrier.wait(timeout=5)
+            return create_review(db, **args).id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = list(pool.map(lambda _: admit(), range(2)))
+    assert first == second
+    with factory() as db:
+        with pytest.raises(ManualReviewConflict):
+            create_review(db, **(args | {"pr_number": 4}))
+        for different in ({"manual_request_key": "new"}, {"installation_id": 2}, {"repo_id": 23},
+                          {"manual_request_key": None}):
+            assert create_review(db, **(args | different)).id != first
+        assert db.query(Review).count() == 5
+        assert {r.executor for r in db.query(Review)} == {"local"}
+        assert db.query(ReviewOutbox).count() == 0

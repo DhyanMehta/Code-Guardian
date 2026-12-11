@@ -56,6 +56,20 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class ManualReviewConflict(ValueError):
+    pass
+
+
+def find_manual_review(db, *, requested_by, installation_id, repo_id, manual_request_key, pr_number):
+    existing = db.query(Review).filter_by(
+        requested_by=requested_by, installation_id=installation_id, repo_id=repo_id,
+        manual_request_key=manual_request_key, executor="local",
+    ).one_or_none()
+    if existing is not None and existing.pr_number != pr_number:
+        raise ManualReviewConflict("This operation key already belongs to another pull request.")
+    return existing
+
+
 def create_review(
     db: Session,
     *,
@@ -69,9 +83,15 @@ def create_review(
     delivery_id: str | None = None,
     requested_by: int | None = None,
     repo_id: int | None = None,
+    manual_request_key: str | None = None,
 ) -> Review:
     """Create a new Review row in 'pending' state."""
+    if manual_request_key is not None and (
+        not requested_by or not installation_id or not repo_id or delivery_id is not None
+    ):
+        raise ValueError("Manual review operation identity is incomplete.")
     review = Review(
+        manual_request_key=manual_request_key,
         repo_full_name=repo_full_name,
         repo_id=repo_id,
         pr_number=pr_number,
@@ -89,6 +109,13 @@ def create_review(
         db.commit()
     except IntegrityError:
         db.rollback()
+        if manual_request_key is not None:
+            existing = find_manual_review(
+                db, requested_by=requested_by, installation_id=installation_id, repo_id=repo_id,
+                manual_request_key=manual_request_key, pr_number=pr_number,
+            )
+            if existing is not None:
+                return existing
         if delivery_id:
             existing = db.query(Review).filter_by(delivery_id=delivery_id).first()
             if existing:

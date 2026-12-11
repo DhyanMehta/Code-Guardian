@@ -34,7 +34,8 @@ Pinecone, and main app session secrets out of the pilot project. The guest
 gets an empty explicit environment and only fixture bytes after preflight.
 
 Apply Alembic through the dedicated direct migration URL before running the
-pilot. The current head is `45bd197e0f83`. In a clean operator shell, use the
+pilot. Use the exact packaged head of the authorized deployment artifact. The
+manual idempotency follow-up adds `78bb627b97e4` after `45bd197e0f83`. In a clean operator shell, use the
 approved environment-variable mechanism to set `ALEMBIC_URL` to the direct
 staging connection. Verify the selected Neon project, branch, and database
 in the dashboard. With the repository venv active, run

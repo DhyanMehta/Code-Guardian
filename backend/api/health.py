@@ -34,20 +34,11 @@ def readiness(request: Request) -> JSONResponse:
 
     # --- PostgreSQL ---
     try:
-        from sqlalchemy import text
-
-        from backend.db.database import get_engine
+        from backend.db.database import get_engine, schema_is_current
 
         engine = get_engine()
         with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-            from alembic.config import Config
-            from alembic.script import ScriptDirectory
-            from pathlib import Path
-            config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
-            config.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "db" / "migrations"))
-            expected = ScriptDirectory.from_config(config).get_current_head()
-            if conn.execute(text("SELECT version_num FROM alembic_version")).scalar() != expected:
+            if not schema_is_current(conn):
                 raise RuntimeError("Database migration required.")
         checks["database"] = "ok"
     except Exception as exc:  # noqa: BLE001 - readiness must never raise
@@ -69,6 +60,7 @@ def readiness(request: Request) -> JSONResponse:
             checks["chromadb"] = "unavailable"
 
         try:
+            from sqlalchemy import text
             from datetime import datetime, timezone, timedelta
             with engine.connect() as conn:
                 last = conn.execute(text("SELECT updated_at FROM worker_heartbeat WHERE id=1")).scalar()

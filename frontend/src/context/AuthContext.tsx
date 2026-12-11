@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ApiError, errorMessage, request } from '../api/client';
+import { advanceRequestSession, ApiError, errorMessage, request } from '../api/client';
 import { parse, parseCallback, parseLogout, parseUser, shape, string, type UserProfile } from '../api/contracts';
 import { safeReturnPath } from '../api/identity';
 import { clearResources, invalidateResources } from '../api/resources';
@@ -25,8 +25,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const generation = useRef(0), action = useRef(false), userId = useRef<number | null>(null);
-  const accept = useCallback((next: UserProfile | null) => {
-    if (userId.current !== (next?.id ?? null)) { clearResources(); clearWriteStates(); }
+  const accept = useCallback((next: UserProfile | null, newSession = false) => {
+    if (newSession || userId.current !== (next?.id ?? null)) {
+      advanceRequestSession(); clearResources(); clearWriteStates();
+    }
     userId.current = next?.id ?? null; setUser(next);
   }, []);
   const refreshSession = useCallback(async () => {
@@ -63,7 +65,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await request('/auth/github/callback', parseCallback, { method: 'POST', body: { code, state }, auth: false });
       return request('/auth/me', parseUser, { auth: false });
     })());
-    try { const next = await exchanges.get(key)!; if (ticket === generation.current) { accept(next); invalidateResources(`u:${next.id}:`); } return sessionStorage.getItem(installationResumeKey) ? '/auth/install?setup_action=resume' : next.installations.length ? safeReturnPath(sessionStorage.getItem(returnKey)) : '/auth/install'; }
+    try { const next = await exchanges.get(key)!; if (ticket === generation.current) { accept(next, true); invalidateResources(`u:${next.id}:`); } return sessionStorage.getItem(installationResumeKey) ? '/auth/install?setup_action=resume' : next.installations.length ? safeReturnPath(sessionStorage.getItem(returnKey)) : '/auth/install'; }
     catch (e) { if (ticket === generation.current) { accept(null); setAuthError(errorMessage(e)); } throw e; }
     finally { if (ticket === generation.current) setLoading(false); }
   }, [accept]);

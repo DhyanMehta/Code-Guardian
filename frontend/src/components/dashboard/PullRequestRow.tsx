@@ -18,6 +18,7 @@ interface Props {
   feedback: ComponentProps<typeof WriteFeedback>;
   onRecover: () => void;
   onSubmit: () => void;
+  onRetryRequest?: () => void;
 }
 
 function revisionText(revision: Props['actions']['revision'], review: ReviewItem) {
@@ -29,7 +30,7 @@ function revisionText(revision: Props['actions']['revision'], review: ReviewItem
   return review.status === 'completed' ? 'Current revision reviewed' : 'Matches the current revision';
 }
 
-export function PullRequestRow({ pr, repo, review, actions, onRecover, onSubmit, feedback }: Props) {
+export function PullRequestRow({ pr, repo, review, actions, onRecover, onSubmit, onRetryRequest, feedback }: Props) {
   const saved = actions.destination ? review : undefined;
   const context = ` for ${repo} PR #${pr.number}`;
   const repository = repositoryDestination(repo);
@@ -73,6 +74,7 @@ export function PullRequestRow({ pr, repo, review, actions, onRecover, onSubmit,
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2 lg:max-w-72 lg:justify-end">
           {actions.recoveryLabel && <Button onClick={onRecover}>{actions.recoveryLabel}</Button>}
+          {onRetryRequest && <Button onClick={onRetryRequest}>Retry same request</Button>}
           {actions.destination && <Link to={actions.destination} aria-label={`${actions.readLabel} #${saved!.id}${context}`}
             className={`control-target control-focus inline-flex items-center justify-center gap-2 rounded-lg px-3 text-control ${actions.primary === 'link' ? 'bg-action text-action-foreground hover:bg-action-hover' : 'text-link underline'}`}>
             {actions.readLabel}<ArrowRight aria-hidden="true" className="size-4" />

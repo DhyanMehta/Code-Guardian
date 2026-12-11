@@ -22,7 +22,9 @@ interface Props {
 }
 
 export function TriggerReview({ userId, installation, repo, pr, latest, review, history, mode, refreshHistory, loadOlder }: Props) {
-  const write = useWrite(`u:${userId}:trigger:${installation}:${repo}:${pr.number}`);
+  const scope = `u:${userId}:trigger:${installation}:${repo}:${pr.number}`;
+  const storageKey = `codeguardian:review-operation:${scope}`;
+  const write = useWrite(scope);
   const navigate = useNavigate();
   const alive = useRef(true);
   useEffect(() => {
@@ -40,14 +42,24 @@ export function TriggerReview({ userId, installation, repo, pr, latest, review, 
   const actions = classifyPrActions({ history, review, mode, head: pr.head_sha,
     busy: write.busy, uncertain: write.uncertain, writeDenied: write.errorStatus === 403 });
 
-  async function submit() {
-    if (!actions.mutation || actions.disabled) return;
+  async function submit(retry = false) {
+    if (retry ? (write.busy || !write.uncertain || history === 'denied') : (!actions.mutation || actions.disabled)) return;
     const result = await write.run(
-      () => request(`${repoPath(installation, repo)}/pulls/${pr.number}/review`, parseAccepted, { method: 'POST' }),
+      async () => {
+        const key = sessionStorage.getItem(storageKey) ?? crypto.randomUUID();
+        sessionStorage.setItem(storageKey, key);
+        const accepted = await request(`${repoPath(installation, repo)}/pulls/${pr.number}/review`, parseAccepted, {
+          method: 'POST', idempotencyKey: key,
+        });
+        if (sessionStorage.getItem(storageKey) === key) sessionStorage.removeItem(storageKey);
+        return accepted;
+      },
       () => invalidateResources(`u:${userId}:i:${installation}:repo:${repo}:`),
+      retry,
     );
     if (result && alive.current) navigate(`/reviews/${result.review_id}`);
   }
   return <PullRequestRow pr={pr} repo={repo} review={review} actions={actions} feedback={write}
-    onSubmit={() => void submit()} onRecover={actions.primary === 'older' ? loadOlder : refreshHistory} />;
+    onSubmit={() => void submit()} onRecover={actions.primary === 'older' ? loadOlder : refreshHistory}
+    onRetryRequest={write.uncertain && history !== 'denied' ? () => void submit(true) : undefined} />;
 }

@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Literal
+from uuid import UUID
 
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+import httpx
+from github import GithubException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -22,9 +25,9 @@ from backend.api.auth import get_current_user
 from backend.api.runtime import require_local_execution
 from backend.db.database import get_db
 from backend.db.models import Installation, User, UserInstallation
-from backend.services.review_service import create_review
+from backend.services.review_service import ManualReviewConflict, create_review, find_manual_review
 
-from backend.services.authorization import require_repo, require_manager, accessible_repos, user_github
+from backend.services.authorization import accessible_repos, github_access_error, require_manager, require_repo, user_github
 
 logger = logging.getLogger(__name__)
 
@@ -173,11 +176,11 @@ def list_installation_repo_pulls(
 ) -> list[dict[str, Any]]:
     """List pull requests for a repository accessible to *installation_id*."""
     _verify_user_installation_access(current_user, installation_id, db)
-    require_repo(current_user, installation_id, f"{owner}/{repo}")
+    repository = require_repo(current_user, installation_id, f"{owner}/{repo}")
 
     try:
         gh = user_github(current_user)
-        gh_repo = gh.get_repo(f"{owner}/{repo}")
+        gh_repo = gh.get_repo(repository["id"])
         pulls = gh_repo.get_pulls(state=state)
         items = []
         from itertools import islice
@@ -195,17 +198,12 @@ def list_installation_repo_pulls(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error(
-            "Failed to fetch pulls for %s/%s on installation %d: %s",
-            owner,
-            repo,
-            installation_id,
-            exc,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to fetch pull requests: {exc}",
-        ) from exc
+        if isinstance(exc, GithubException):
+            error = github_access_error(httpx.Response(exc.status or 502, headers=exc.headers), exc.data)
+            if error is not None:
+                raise error from None
+        logger.warning("GitHub pull request lookup failed (%s).", type(exc).__name__)
+        raise HTTPException(502, "GitHub pull requests are unavailable.") from None
 
 
 @router.post("/{installation_id}/repos/{owner}/{repo}/pulls/{number}/review", status_code=status.HTTP_202_ACCEPTED,
@@ -215,13 +213,24 @@ def trigger_review(
     owner: str,
     repo: str,
     number: int,
-    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    idempotency_key: UUID = Header(),
 ) -> dict[str, Any]:
     """Manually trigger a CodeGuardian review for a specific pull request."""
     _verify_user_installation_access(current_user, installation_id, db)
     authorized_repository = require_repo(current_user, installation_id, f"{owner}/{repo}", write=True)
+
+    operation = str(idempotency_key)
+    try:
+        existing = find_manual_review(
+            db, requested_by=current_user.id, installation_id=installation_id,
+            repo_id=authorized_repository["id"], manual_request_key=operation, pr_number=number,
+        )
+    except ManualReviewConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    if existing is not None:
+        return {"status": "accepted", "review_id": existing.id}
 
     try:
         gh = user_github(current_user)
@@ -235,32 +244,32 @@ def trigger_review(
         head_repo_full_name = pr.head.repo.full_name if pr.head.repo else ""
         is_fork = head_repo_full_name != "" and head_repo_full_name != f"{owner}/{repo}"
 
+    except HTTPException:
+        raise
     except Exception as exc:
-        logger.error(
-            "Failed to fetch PR %d for %s/%s on installation %d: %s",
-            number,
-            owner,
-            repo,
-            installation_id,
-            exc,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to fetch pull request: {exc}",
-        ) from exc
+        if isinstance(exc, GithubException):
+            error = github_access_error(httpx.Response(exc.status or 502, headers=exc.headers), exc.data)
+            if error is not None:
+                raise error from None
+        logger.warning("GitHub pull request lookup failed (%s).", type(exc).__name__)
+        raise HTTPException(502, "GitHub pull request details are unavailable.") from None
 
-    review = create_review(
-        db,
-        repo_full_name=f"{owner}/{repo}",
-        repo_id=authorized_repository["id"],
-        pr_number=number,
-        head_sha=head_sha,
-        base_sha=base_sha,
-        base_ref=base_ref,
-        is_fork=is_fork,
-        installation_id=installation_id,
-        requested_by=current_user.id,
-    )
+    try:
+        review = create_review(
+            db,
+            repo_full_name=f"{owner}/{repo}",
+            repo_id=authorized_repository["id"],
+            pr_number=number,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            base_ref=base_ref,
+            is_fork=is_fork,
+            installation_id=installation_id,
+            requested_by=current_user.id,
+            manual_request_key=operation,
+        )
+    except ManualReviewConflict as exc:
+        raise HTTPException(409, str(exc)) from None
 
     logger.info(
         "Manual review triggered by user %s for %s/%s#%d (review_id=%d).",

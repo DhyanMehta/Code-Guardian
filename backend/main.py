@@ -55,7 +55,8 @@ def create_app(*, http_preview: bool = False) -> FastAPI:
         allow_origins=_cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization"],
+        expose_headers=["Retry-After"],
+        allow_headers=["Content-Type", "Authorization", "Idempotency-Key"],
     )
 
     @app.middleware("http")

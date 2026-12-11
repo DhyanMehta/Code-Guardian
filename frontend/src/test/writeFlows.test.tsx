@@ -84,6 +84,24 @@ describe('real write contracts', () => {
     const posts = fetch.mock.calls.filter(([, o]) => o.method === 'POST');
     expect(posts).toHaveLength(1); expect(posts[0][0]).toContain('/pulls/1/review'); expect(posts[0][1].body).toBeUndefined();
   });
+  it('reuses the manual operation key after a dropped response', async () => {
+    const keys: (string | null)[] = [];
+    const fetch = vi.fn((url: string, options: RequestInit) => {
+      if (options.method === 'POST') {
+        keys.push(new Headers(options.headers).get('Idempotency-Key'));
+        if (keys.length === 1) return Promise.reject(new TypeError('Response lost'));
+        return Promise.resolve(json({ status: 'accepted', review_id: 12 }, 202));
+      }
+      return Promise.resolve(url.endsWith('/reviews/12') ? json(review({ id: 12, status: 'pending' })) : backend(url));
+    });
+    vi.stubGlobal('fetch', fetch); open('/repos/owner/httpx?installation_id=7');
+    fireEvent.click(await screen.findByRole('button', { name: 'Run Another Review for owner/httpx PR #1' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry same request' }));
+    expect(await screen.findByRole('heading', { name: /Review #12.*owner\/httpx PR #1/ })).toBeInTheDocument();
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
+    expect(keys).toEqual([keys[0], keys[0]]);
+    expect(Object.keys(sessionStorage).filter(key => key.startsWith('codeguardian:review-operation:'))).toEqual([]);
+  });
   it('creates one fix branch, displays skipped reasons before approval, then persists the decision', async () => {
     let current = review({ fixable_count: 2 });
     const fetch = vi.fn((url: string, options: RequestInit) => {

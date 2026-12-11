@@ -19,7 +19,7 @@ def github_fixture(request):
     responses = {
         "/login/oauth/access_token": {"access_token": "synthetic-oauth-token"},
         "/user": {"id": 12, "login": "preview-fixture"},
-        "/user/installations": {"installations": []},
+        "/user/installations": {"total_count": 0, "installations": []},
     }
     return httpx.Response(200, json=responses[request.url.path])
 

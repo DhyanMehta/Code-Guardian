@@ -13,8 +13,12 @@ export function delay(ms: number, signal?: AbortSignal) {
     if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
   });
 }
-interface Options { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown; signal?: AbortSignal; retries?: number; auth?: boolean; acceptedStatuses?: number[] }
+let sessionGeneration = 0;
+export function advanceRequestSession() { sessionGeneration++; }
+
+interface Options { idempotencyKey?: string; method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown; signal?: AbortSignal; retries?: number; auth?: boolean; acceptedStatuses?: number[] }
 export async function request<T>(path: string, decode: (v: unknown) => T, options: Options = {}): Promise<T> {
+  const requestSession = sessionGeneration;
   const method = options.method || 'GET';
   const retries = options.retries ?? (method === 'GET' ? 2 : 0);
   for (let attempt = 0; ; attempt++) {
@@ -25,21 +29,24 @@ export async function request<T>(path: string, decode: (v: unknown) => T, option
     const timeout = setTimeout(abort, method === 'GET' ? 15_000 : 120_000);
     try {
       const multipart = options.body instanceof FormData;
+      const headers: Record<string, string> = {};
+      if (options.body !== undefined && !multipart) headers['Content-Type'] = 'application/json';
+      if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey;
       const response = await fetch(`${API_BASE}${path}`, {
         method, credentials: 'include', signal: controller.signal,
-        headers: options.body !== undefined && !multipart ? { 'Content-Type': 'application/json' } : undefined,
+        headers: Object.keys(headers).length ? headers : undefined,
         body: options.body === undefined ? undefined : multipart ? options.body as FormData : JSON.stringify(options.body),
       });
       const text = await response.text();
       let data: unknown;
       try { data = text ? JSON.parse(text) : null; } catch { data = null; }
       if (!response.ok && !options.acceptedStatuses?.includes(response.status)) {
-        if (response.status === 401 && options.auth !== false) window.dispatchEvent(new Event('codeguardian:unauthorized'));
+        if (response.status === 401 && options.auth !== false && requestSession === sessionGeneration && !controller.signal.aborted) window.dispatchEvent(new Event('codeguardian:unauthorized'));
         const detail = data && typeof data === 'object' && 'detail' in data ? data.detail : null;
         const message = typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : `Request failed (${response.status}).`;
         const header = response.headers.get('Retry-After');
         const retryAfter = header ? Math.max(0, /^\d+(\.\d+)?$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now()) : 0;
-        throw new ApiError(response.status, message, Number.isFinite(retryAfter) ? retryAfter : 0);
+        throw new ApiError(response.status, message, Number.isFinite(retryAfter) ? Math.min(retryAfter, 3_600_000) : 0);
       }
       return decode(data);
     } catch (error) {

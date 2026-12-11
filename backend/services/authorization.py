@@ -1,6 +1,7 @@
 """GitHub user-scoped authorization. Installation tokens never authorize a person."""
 from datetime import datetime, timedelta, timezone
 import time
+from email.utils import parsedate_to_datetime
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
@@ -64,23 +65,62 @@ def store_tokens(user, data):
     user.token_expires_at = (datetime.now(timezone.utc) + timedelta(seconds=int(data["expires_in"]))) if data.get("expires_in") else None
 
 
-def github_json(token: str, path: str, *, params=None):
-    """Bounded retries for idempotent GitHub reads; never expose response secrets."""
+def _retry_seconds(response: httpx.Response) -> int:
+    value = response.headers.get("Retry-After", "")
+    try:
+        if value.isascii() and value.isdecimal() and len(value) <= 10:
+            seconds = int(value)
+        elif value:
+            seconds = int(parsedate_to_datetime(value).timestamp() - time.time()) + 1
+        else:
+            reset = response.headers.get("X-RateLimit-Reset", "")
+            seconds = int(reset) - int(time.time()) if reset.isascii() and reset.isdecimal() and len(reset) <= 12 else 60
+    except (ValueError, TypeError, OverflowError, OSError):
+        seconds = 60
+    return max(1, min(seconds, 3600))
+
+
+def github_access_error(response: httpx.Response, body=None) -> HTTPException | None:
+    code = response.status_code
+    message = body.get("message", "") if isinstance(body, dict) else ""
+    secondary = isinstance(message, str) and "secondary rate limit" in message.lower()
+    if code == 429 or (code == 403 and (
+        secondary or response.headers.get("X-RateLimit-Remaining") == "0"
+        or "Retry-After" in response.headers
+    )):
+        return HTTPException(429, "GitHub rate limit reached. Try again later.",
+                             headers={"Retry-After": str(_retry_seconds(response))})
+    if code in (401, 403, 404):
+        return HTTPException(401 if code == 401 else 403, "GitHub access is unavailable for this resource.")
+    return None
+
+
+def github_read(client, token: str, path: str, *, params=None):
+    """Read GitHub with bounded retries and safe, typed public failures."""
     for attempt in range(3):
         try:
-            with httpx.Client(timeout=15) as client:
-                response = client.get("https://api.github.com" + path, params=params,
-                    headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
-            if response.status_code in (401, 403, 404):
-                raise HTTPException(401 if response.status_code == 401 else 403, "GitHub access is unavailable for this resource.")
-            if response.status_code == 429 or response.status_code >= 500:
-                response.raise_for_status()
+            response = client.get("https://api.github.com" + path, params=params,
+                                  headers={"Authorization": f"Bearer {token}",
+                                           "Accept": "application/vnd.github+json"})
+            if response.status_code in (401, 403, 404, 429):
+                try:
+                    body = response.json() if response.status_code == 403 else None
+                except ValueError:
+                    body = None
+                error = github_access_error(response, body)
+                if error is not None:
+                    raise error
             response.raise_for_status()
             return response.json()
         except (httpx.HTTPError, ValueError) as exc:
             if attempt == 2:
                 raise HTTPException(502, "GitHub is temporarily unavailable.") from exc
             time.sleep(0.25 * 2**attempt)
+
+
+def github_json(token: str, path: str, *, params=None):
+    with httpx.Client(timeout=15) as client:
+        return github_read(client, token, path, params=params)
 
 
 def github_pages(token: str, path: str, key: str):

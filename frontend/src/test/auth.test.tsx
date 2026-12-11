@@ -1,9 +1,10 @@
 import { StrictMode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from '../context/AuthContext';
 import { AuthCallbackPage } from '../pages/AuthCallbackPage';
+import { request } from '../api/client';
 import { installation } from './fixtures';
 const user = { id: 1, github_user_id: 2, github_login: 'test', avatar_url: null, installations: [installation] };
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
@@ -34,4 +35,25 @@ describe('authentication lifecycle', () => {
     render(<MemoryRouter initialEntries={['/auth/callback?code=first-install&state=state']}><AuthProvider><Routes><Route path="/auth/callback" element={<AuthCallbackPage/>}/><Route path="/auth/install" element={<p>Choose repositories first</p>}/></Routes></AuthProvider></MemoryRouter>);
     expect(await screen.findByText('Choose repositories first')).toBeInTheDocument();
   });
+});
+
+it.each(['GET', 'POST'] as const)('ignores an old session 401 from a pending %s', async method => {
+  let finish!: (response: Response) => void;
+  let profile = user;
+  vi.stubGlobal('fetch', vi.fn((url: string) => {
+    if (url.endsWith('/old-request')) return new Promise<Response>(resolve => { finish = resolve; });
+    return Promise.resolve(json(url.endsWith('/auth/me') ? profile : { user: profile }));
+  }));
+  function Controls() {
+    const auth = useAuth();
+    return <><Session /><button onClick={() => void auth.completeOAuth('new-' + method, 'fixture')}>Switch account</button></>;
+  }
+  render(<AuthProvider><Controls /></AuthProvider>);
+  await screen.findByText('test');
+  const oldRequest = request('/old-request', value => value, { method }).catch(error => error);
+  profile = { ...user, id: 3, github_login: 'new-account' };
+  fireEvent.click(screen.getByText('Switch account'));
+  await screen.findByText('new-account');
+  await act(async () => { finish(json({}, 401)); await oldRequest; });
+  expect(screen.getByText('new-account')).toBeInTheDocument();
 });

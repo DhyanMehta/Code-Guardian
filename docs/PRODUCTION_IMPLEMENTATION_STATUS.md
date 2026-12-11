@@ -1,5 +1,28 @@
 # Production implementation status
 
+## Local application correctness follow-up
+
+- `CG-AUTH-01`: callback and refresh share bounded inventory validation. Invalid responses
+  and failed authorization checks preserve the last verified links. OAuth upstream errors
+  use stable public messages. A successful callback establishes the session via cookie.
+- `CG-AUTH-02`: GitHub quota failures return HTTP 429 with validated retry timing.
+  Permission denial stays separate. A delayed 401 from an older request cannot clear
+  a newer frontend session.
+- `CG-DB-01`: both readiness profiles require the exact packaged Alembic revision set.
+- `CG-IN-01`: the local manual admission endpoint requires a UUID operation key.
+  A scoped PostgreSQL constraint makes concurrent retries converge. The browser keeps
+  the operation key through an uncertain response and allocates a new one after success.
+- Regression coverage includes incomplete GitHub pages, rollback, quota and permission
+  distinctions, delayed frontend reads and writes, PostgreSQL readiness and concurrent
+  admission, and browser retry with the original operation key.
+- Follow-up schema head: `78bb627b97e4`. Existing rows keep null manual keys. A schema
+  downgrade removes the keys and their replay protection, so drain or reconcile
+  outstanding manual requests before a separately authorized rollback.
+- Hosted CI and protected cloud verification are pending for this follow-up. Both
+  historical incident dispositions remain open. The protected synthetic pilot and
+  public review intake remain gated.
+
+
 ## Sanitized publication candidate
 
 - The release candidate uses a clean ancestry and is verified separately

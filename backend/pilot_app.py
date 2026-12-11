@@ -3,17 +3,17 @@
 import hmac
 import logging
 import os
-from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
-from alembic.script import ScriptDirectory
-from sqlalchemy import func, select, text
+from alembic.util import CommandError
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
+from backend.db.database import schema_is_current
 from backend.db.models import Installation, Review, ReviewOutbox
 from backend.services import hosted_dispatch as dispatch
 from backend.services.hosted_pilot import (
@@ -56,11 +56,10 @@ def pilot_ready():
     """Check configuration and schema without publishing traffic or creating guests."""
     checks = {"snapshot_configuration": "ok" if configured_snapshot() else "unavailable"}
     try:
-        expected = ScriptDirectory(str(Path(__file__).parent / "db" / "migrations")).get_current_head()
         with pilot_sessions().begin() as db:
-            actual = db.scalars(text("SELECT version_num FROM alembic_version")).all()
-        checks["database_schema"] = "ok" if expected and actual == [expected] else "mismatch"
-    except (RuntimeError, SQLAlchemyError):
+            current = schema_is_current(db)
+        checks["database_schema"] = "ok" if current else "mismatch"
+    except (RuntimeError, SQLAlchemyError, CommandError):
         checks["database_schema"] = "unavailable"
     ready = all(status == "ok" for status in checks.values())
     return JSONResponse({"ready": ready, "checks": checks}, status_code=200 if ready else 503)

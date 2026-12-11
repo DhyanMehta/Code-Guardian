@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import NullPool
@@ -49,6 +49,16 @@ def create_application_engine(database_url: str) -> Engine:
         connection.exec_driver_sql("SET LOCAL lock_timeout = '10s'")
 
     return engine
+
+
+def schema_is_current(connection) -> bool:
+    """Compare the entire database revision set with the packaged schema head."""
+    from pathlib import Path
+    from alembic.script import ScriptDirectory
+
+    expected = ScriptDirectory(str(Path(__file__).parent / "migrations")).get_current_head()
+    actual = connection.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
+    return expected is not None and actual == [expected]
 
 
 def get_engine() -> Engine:
