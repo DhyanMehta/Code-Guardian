@@ -137,8 +137,8 @@ it('opens a historical record with its own timestamp, outcome and canonical read
   expect(record.getByText('Failed')).toBeVisible();
   expect(record.getByText('GitHub report · delivery not recorded')).toBeVisible();
   expect(record.getByText(timestamp)).not.toBeVisible();
-  const creation = record.getByText(/1 Oct 2026/).closest('summary')!;
-  expect(creation).toHaveTextContent(/^Created/);
+  const creation = record.getByText(/^Created\b/, { selector: 'summary' });
+  expect(creation.querySelector('time')).toHaveAttribute('datetime', '2026-10-01T04:30:00.123Z');
   fireEvent.click(creation);
   expect(record.getByText(timestamp)).toBeVisible();
   expect(screen.getByText('No additional history available.')).toBeVisible();
