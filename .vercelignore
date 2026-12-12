@@ -1,0 +1,21 @@
+# Backend project root. Frontend is a separate Vercel project.
+frontend/
+docs/
+scripts/
+scratch/
+tasks/
+codeguardian_backend.egg-info/
+backend/tests/
+backend/venv/
+backend/secrets/
+backend/tools/parser/
+**/node_modules/
+**/.env*
+**/*.pem
+**/*.key
+**/*.log
+**/__pycache__/
+chroma_db/
+backend/RESTORE_ENV*
+backend/environment-info.json
+backend/requirements-frozen.txt

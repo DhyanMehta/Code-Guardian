@@ -1,139 +1,116 @@
-"""Gitleaks runner.
-
-Runs the Gitleaks binary (secrets scanner) against a target directory. Gitleaks is
-a compiled binary rather than a Python package, so a missing/one-executable binary
-is reported distinctly (:class:`ScannerNotFoundError`) from a clean scan that simply
-found zero secrets (an empty finding list).
-
-Gitleaks exit-code convention used here:
-    0  -> scan ran, no leaks found (clean)
-    1  -> scan ran, leaks found (report written)
-    >1 -> gitleaks itself errored
-"""
+"""Pinned Gitleaks directory scan with a redacted, bounded result contract."""
 
 from __future__ import annotations
 
 import json
-import logging
-import os
+import re
+import subprocess
 import tempfile
+from pathlib import Path
 
 from backend.tools.results import (
-    RawFinding,
-    ScannerExecutionError,
-    ScannerOutputError,
-    Severity,
-    run_process,
+    RawFinding, ScannerExecutionError, ScannerOutputError,
+    ScannerTimeoutError, Severity, _resolve_executable, run_process,
 )
 
-logger = logging.getLogger(__name__)
-
 SCANNER = "gitleaks"
+GITLEAKS_VERSION = "8.30.1"
 DEFAULT_TIMEOUT = 300
-# Gitleaks does not assign severities; a leaked secret is treated as high severity.
-_SECRET_SEVERITY = Severity.HIGH
+MAX_REPORT_BYTES = 4 * 1024 * 1024
+_RULE = re.compile(r"[A-Za-z0-9_.-]{1,160}")
 
 
-def parse_output(report_json: str) -> list[RawFinding]:
-    """Parse a Gitleaks JSON report (a JSON array) into findings.
-
-    An empty/whitespace report or the literal ``null`` is treated as zero findings.
-    Raises:
-        ScannerOutputError: the report is not valid Gitleaks JSON.
-    """
-    text = report_json.strip()
-    if not text or text == "null":
-        return []
-
+def parse_output(report_json: str, *, from_stdin: bool = False) -> list[RawFinding]:
+    """Keep safe structured fields. Discard scanner descriptions and matches."""
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise ScannerOutputError(SCANNER, f"invalid JSON report: {exc}") from exc
+        rows = json.loads(report_json)
+    except (ValueError, RecursionError):
+        raise ScannerOutputError(SCANNER, "Invalid JSON report.") from None
+    if not isinstance(rows, list):
+        raise ScannerOutputError(SCANNER, "Expected a JSON array of findings.")
 
-    if not isinstance(data, list):
-        raise ScannerOutputError(
-            SCANNER, "unexpected JSON shape (expected a list of findings)"
-        )
-
-    findings: list[RawFinding] = []
-    for item in data:
-        try:
-            rule = str(item.get("RuleID") or item.get("Rule") or "secret")
-            desc = str(item.get("Description", "") or "Potential secret detected")
-            findings.append(
-                RawFinding(
-                    scanner=SCANNER,
-                    rule_id=rule,
-                    message=desc.strip(),
-                    severity=_SECRET_SEVERITY,
-                    file_path=item.get("File"),
-                    line=item.get("StartLine"),
-                )
-            )
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise ScannerOutputError(
-                SCANNER, f"malformed finding entry: {exc}"
-            ) from exc
+    findings = []
+    malformed = False
+    for item in rows:
+        if not isinstance(item, dict):
+            malformed = True
+            continue
+        rule, path, line = item.get("RuleID"), item.get("File"), item.get("StartLine")
+        if (
+            not isinstance(rule, str) or not _RULE.fullmatch(rule)
+            or not isinstance(path, str) or len(path) > 4096 or (not path and not from_stdin)
+            or any(ord(char) < 32 for char in path)
+            or type(line) is not int or line < 1
+        ):
+            malformed = True
+            continue
+        relative = "stdin" if from_stdin else path.replace("\\", "/")
+        findings.append(RawFinding(SCANNER, rule, "Potential secret detected", Severity.HIGH, relative, line))
+    if malformed:
+        raise ScannerOutputError(SCANNER, "Malformed finding records.", partial_findings=findings)
     return findings
 
 
-def run(
-    target_path: str,
-    *,
-    timeout: int = DEFAULT_TIMEOUT,
-    executable: str = "gitleaks",
-) -> list[RawFinding]:
-    """Run Gitleaks against ``target_path`` and return findings.
-
-    An empty list means a clean scan (zero secrets). Raises:
-        ScannerNotFoundError: the gitleaks binary is not present/executable.
-        ScannerTimeoutError: the scan timed out.
-        ScannerExecutionError: gitleaks exited with an error status (>1).
-        ScannerOutputError: the JSON report could not be parsed.
-    """
-    fd, report_path = tempfile.mkstemp(prefix="gitleaks_", suffix=".json")
-    os.close(fd)
+def _scan(command: list[str], *, timeout: int, input_data: bytes | None = None) -> int:
+    # Keep provider stdout/stderr out of process memory and logs.
     try:
+        return subprocess.run(
+            command, timeout=timeout, check=False, input=input_data,
+            stdin=subprocess.DEVNULL if input_data is None else None,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode
+    except subprocess.TimeoutExpired:
+        raise ScannerTimeoutError(SCANNER, "Directory scan exceeded its deadline.") from None
+    except OSError:
+        raise ScannerExecutionError(SCANNER, "Could not start directory scan.") from None
+
+
+def run(target_path: str, *, timeout: int = DEFAULT_TIMEOUT, executable: str = "gitleaks") -> list[RawFinding]:
+    """Scan a directory using the pinned native release."""
+    return _run("dir", str(Path(target_path).resolve()), timeout, executable)
+
+
+def screen_prompt(prompt: bytes) -> list[RawFinding]:
+    """Classify bounded prompt bytes locally without writing input to disk."""
+    if not prompt or len(prompt) > 64 * 1024:
+        raise ScannerOutputError(SCANNER, "Invalid prompt size for local screening.")
+    return _run("stdin", None, 10, "gitleaks", input_data=prompt)
+
+
+def _run(mode, source, timeout, executable, *, input_data=None):
+    binary = _resolve_executable(executable)
+    with tempfile.TemporaryDirectory(prefix="codeguardian-gitleaks-") as tmp:
+        root = Path(tmp)
+        (root / "rules.toml").write_text("[extend]\nuseDefault = true\n", encoding="utf-8")
+        (root / "ignore").touch()
+        version = run_process(SCANNER, [binary, "version"], timeout=min(10, timeout))
+        if version.returncode != 0 or version.stdout.strip() != GITLEAKS_VERSION:
+            raise ScannerExecutionError(SCANNER, f"Gitleaks {GITLEAKS_VERSION} is required.")
+
+        report = root / "report.json"
         command = [
-            executable,
-            "detect",
-            "--source",
-            target_path,
-            "--no-git",
-            "--report-format",
-            "json",
-            "--report-path",
-            report_path,
-            "--exit-code",
-            "1",
-            "--no-banner",
+            binary, mode, "--config", str(root / "rules.toml"),
+            "--gitleaks-ignore-path", str(root / "ignore"), "--ignore-gitleaks-allow",
+            "--redact=100", "--no-banner", "--report-format", "json",
+            "--report-path", str(report), "--exit-code", "1",
         ]
-        # A missing binary raises ScannerNotFoundError from run_process — distinct
-        # from a clean scan below.
-        proc = run_process(SCANNER, command, timeout=timeout)
-
-        if proc.returncode == 0:
-            logger.info("Gitleaks scan complete: no secrets found.")
-            return []
-
-        if proc.returncode == 1:
-            try:
-                with open(report_path, encoding="utf-8") as fh:
-                    report = fh.read()
-            except OSError as exc:
-                raise ScannerOutputError(
-                    SCANNER, f"could not read report file: {exc}"
-                ) from exc
-            findings = parse_output(report)
-            logger.info("Gitleaks scan complete: %d secret(s).", len(findings))
-            return findings
-
-        detail = proc.stderr.strip() or proc.stdout.strip() or "unknown error"
-        raise ScannerExecutionError(
-            SCANNER, f"gitleaks exited {proc.returncode}: {detail[:500]}"
+        if source is not None:
+            command.extend(["--", source])
+        status = _scan(command, timeout=timeout) if input_data is None else _scan(
+            command, timeout=timeout, input_data=input_data,
         )
-    finally:
         try:
-            os.remove(report_path)
-        except OSError:
-            logger.debug("Could not remove gitleaks temp report %s", report_path)
+            with report.open("rb") as stream:
+                data = stream.read(MAX_REPORT_BYTES + 1)
+            if len(data) > MAX_REPORT_BYTES:
+                raise ScannerOutputError(SCANNER, "Directory report exceeded the output limit.")
+            findings = parse_output(data.decode("utf-8"), from_stdin=mode == "stdin")
+        except (OSError, UnicodeError):
+            if status not in (0, 1):
+                raise ScannerExecutionError(SCANNER, f"Directory scan exited {status}.") from None
+            raise ScannerOutputError(SCANNER, "Directory scan report could not be read.") from None
+        if status not in (0, 1):
+            raise ScannerOutputError(SCANNER, f"Directory scan exited {status}.", partial_findings=findings)
+        if bool(findings) != (status == 1):
+            raise ScannerOutputError(SCANNER, "Directory report disagrees with exit status.", partial_findings=findings)
+        return findings

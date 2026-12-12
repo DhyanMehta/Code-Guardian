@@ -1,0 +1,3 @@
+-r ../../requirements-http.in
+vercel-queue[typed]==0.11.2
+vercel-sandbox==1.3.0

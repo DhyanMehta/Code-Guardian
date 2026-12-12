@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "installCommand": "python -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r requirements.txt && python -m pip check",
+  "schedules": {
+    "codeguardian-pilot-recovery": {
+      "schedule": "*/15 * * * *",
+      "topic": "codeguardian-pilot-recovery"
+    }
+  }
+}

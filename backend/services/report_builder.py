@@ -2,16 +2,23 @@
 
 Normalizes findings from all four specialist agents into a unified schema, ranks
 them by severity, and renders a single PR-comment markdown string.
+
+Agent status comes from the structured ``agent_outcomes`` slice of the graph state,
+never from note text. A count of zero findings is ambiguous on its own: it means
+"clean" for an agent that ran and "unknown" for one that could not, and reporting
+the latter as a success hides a broken review.
 """
 
 from __future__ import annotations
 
 import json
+import html
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from backend.agents.state import ReviewState
+from backend.agents.state import AgentOutcome, ReviewState
 from backend.agents.supervisor import AGENT_NAMES
 from backend.tools.results import Severity
 
@@ -42,6 +49,13 @@ _SEVERITY_LABELS = {
     Severity.UNKNOWN: "❓ Unknown",
 }
 
+_COVERAGE_DISPLAY = {
+    "complete": "✅ Complete coverage",
+    "partial": "⚠️ Partial coverage",
+    "failed": "❌ Analysis failed",
+    "not recorded": "⚠️ Coverage not recorded",
+}
+
 
 @dataclass
 class UnifiedFinding:
@@ -56,6 +70,10 @@ class UnifiedFinding:
     category: str = ""
     fixable: bool = False
     fix_data: dict | None = None
+    record_id: int | None = None
+    evidence: dict | None = None
+    """Database id when this finding was rebuilt from a persisted row. Lets callers
+    map a ranked result back to the ORM record without re-deriving the order."""
 
 
 @dataclass
@@ -63,10 +81,17 @@ class AgentStatus:
     """Summary status for one agent's run."""
 
     name: str
-    succeeded: bool = True
+    outcome: AgentOutcome = AgentOutcome.OK
     finding_count: int = 0
     error_message: str | None = None
     scanner_info: str | None = None
+    coverage: dict | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        """True only when the agent actually completed its analysis."""
+        return self.outcome is AgentOutcome.OK and (self.coverage is None or
+               self.coverage["status"] in {"complete", "not_applicable"})
 
 
 @dataclass
@@ -79,6 +104,47 @@ class AggregatedReport:
     @property
     def fixable_count(self) -> int:
         return sum(1 for f in self.findings if f.fixable)
+
+
+def _coverage_category(status: AgentStatus) -> str | None:
+    coverage = status.coverage or {}
+    recorded = coverage.get("status")
+    if status.outcome is AgentOutcome.FAILED or coverage.get("execution") == "failed":
+        return "failed"
+    if recorded == "not_applicable":
+        return None
+    if recorded == "partial":
+        return "partial"
+    if recorded == "complete" and status.outcome is AgentOutcome.OK:
+        return "complete"
+    return "not recorded"
+
+
+def coverage_headline(report: AggregatedReport) -> str:
+    if not report.agent_statuses:
+        return "Review finished. Coverage not recorded."
+    categories = [_coverage_category(status) for status in report.agent_statuses]
+    applicable = len(categories) - categories.count(None)
+    if not applicable:
+        return "Review finished. No agents had applicable files."
+    scope = "applicable " if applicable < len(categories) else ""
+    noun = "agent" if applicable == 1 else "agents"
+    sentences = [
+        f"Review finished. {categories.count('complete')} of {applicable} {scope}{noun} with complete coverage."
+    ]
+    for category in ("partial", "failed", "not recorded"):
+        if count := categories.count(category):
+            sentences.append(f"{count} {category}.")
+    return " ".join(sentences)
+
+
+def no_findings_text(report: AggregatedReport) -> str:
+    if not report.agent_statuses or not all(status.succeeded for status in report.agent_statuses):
+        return "No findings in completed checks; review incomplete."
+    categories = [_coverage_category(status) for status in report.agent_statuses]
+    if "complete" in categories and all(category in {"complete", None} for category in categories):
+        return "No issues found."
+    return "No findings reported."
 
 
 def aggregate(state: ReviewState) -> AggregatedReport:
@@ -96,7 +162,42 @@ def aggregate(state: ReviewState) -> AggregatedReport:
     _aggregate_documentation(state, findings, statuses)
 
     findings.sort(key=_sort_key)
+    for status in statuses:
+        status.coverage = state.get("agent_coverage", {}).get(status.name)
     return AggregatedReport(findings=findings, agent_statuses=statuses)
+
+
+def _agent_outcome(state: ReviewState, agent_name: str) -> AgentOutcome:
+    """Read an agent's structured outcome, defaulting to OK when unreported."""
+    outcomes = state.get("agent_outcomes", {}) or {}
+    return AgentOutcome.coerce(outcomes.get(agent_name, AgentOutcome.UNKNOWN.value))
+
+
+def _first_note(notes: list[str]) -> str | None:
+    return notes[0] if notes else None
+
+
+def format_scanner_info(scanner_statuses: Iterable[Any]) -> str | None:
+    """Render per-scanner outcomes as the compact string used in Agent Status.
+
+    Shared by the live-review path (which has ``ScannerStatus`` dataclasses) and the
+    replay-from-database path (which has dicts), so a report re-rendered from
+    persisted rows is identical to the comment that was posted.
+    """
+    parts: list[str] = []
+    for status in scanner_statuses or []:
+        if isinstance(status, dict):
+            scanner = status.get("scanner", "unknown")
+            ok = bool(status.get("ok"))
+            error_type = status.get("error_type")
+        else:
+            scanner = status.scanner
+            ok = status.ok
+            error_type = status.error_type
+        parts.append(
+            f"{scanner} OK" if ok else f"{scanner} failed ({error_type or 'unknown'})"
+        )
+    return ", ".join(parts) if parts else None
 
 
 def _sort_key(f: UnifiedFinding) -> tuple[int, int, str, int]:
@@ -115,35 +216,39 @@ def _aggregate_security(
 ) -> None:
     agent_name = "security"
     notes = state.get("agent_notes", {}).get(agent_name, [])
-    is_failed = any(n.startswith("Agent failed:") for n in notes)
+    outcome = _agent_outcome(state, agent_name)
 
     triaged = state.get("triaged_findings", {}).get(agent_name, [])
+    enrichments = {item.fingerprint: item for item in triaged}
+    observations = {item.fingerprint: item for item in state.get("raw_findings", {}).get(agent_name, [])}
     scanner_statuses = state.get("scanner_statuses", {}).get(agent_name, [])
-
-    scanner_parts = []
-    for ss in scanner_statuses:
-        if ss.ok:
-            scanner_parts.append(f"{ss.scanner} OK")
-        else:
-            scanner_parts.append(f"{ss.scanner} failed ({ss.error_type or 'unknown'})")
 
     statuses.append(AgentStatus(
         name=agent_name,
-        succeeded=not is_failed,
-        finding_count=len(triaged),
-        error_message=notes[0] if is_failed and notes else None,
-        scanner_info=", ".join(scanner_parts) if scanner_parts else None,
+        outcome=outcome,
+        finding_count=len(observations),
+        error_message=_first_note(notes) if outcome is not AgentOutcome.OK else None,
+        scanner_info=format_scanner_info(scanner_statuses),
     ))
 
-    for tf in triaged:
+    for fingerprint, observation in observations.items():
+        enrichment = enrichments.get(fingerprint)
+        evidence = {
+            "kind": "scanner", "scanner": observation.scanner, "rule_id": observation.rule_id,
+            "fingerprint": fingerprint, "original_severity": observation.severity.value,
+        }
+        if enrichment:
+            evidence["ai_severity"] = enrichment.triaged_severity.value
+            evidence["ai_explanation"] = enrichment.explanation
         findings.append(UnifiedFinding(
             agent=agent_name,
-            severity=tf.triaged_severity if isinstance(tf.triaged_severity, Severity) else Severity.normalize(str(tf.triaged_severity)),
-            title=tf.rule_id,
-            detail=tf.explanation,
-            file_path=tf.file_path,
-            line=tf.line,
-            category=tf.rule_id,
+            severity=observation.severity,
+            title=observation.rule_id,
+            detail=f"{observation.scanner}: {observation.message}",
+            file_path=observation.file_path,
+            line=observation.line,
+            category=observation.rule_id,
+            evidence=evidence,
         ))
 
 
@@ -154,29 +259,40 @@ def _aggregate_quality(
 ) -> None:
     agent_name = "quality"
     notes = state.get("agent_notes", {}).get(agent_name, [])
-    is_failed = any(n.startswith("Agent failed:") for n in notes)
-
     quality_data = state.get("quality_result", {}).get(agent_name, {})
     quality_findings = quality_data.get("findings", [])
 
+    # The agent reports its own outcome; prefer that over the graph-level default so
+    # a degraded run (no RAG context, unusable LLM response) is never shown as clean.
+    outcome = _agent_outcome(state, agent_name)
+    if "outcome" in quality_data:
+        outcome = AgentOutcome.coerce(quality_data.get("outcome"))
+
+    error_message = quality_data.get("failure_reason")
+    if not error_message and outcome is not AgentOutcome.OK:
+        error_message = _first_note(notes)
+
     statuses.append(AgentStatus(
         name=agent_name,
-        succeeded=not is_failed,
+        outcome=outcome,
         finding_count=len(quality_findings),
-        error_message=notes[0] if is_failed and notes else None,
+        error_message=error_message,
     ))
 
     for qf in quality_findings:
         if isinstance(qf, dict):
             sev = Severity.normalize(qf.get("severity", "medium"))
+            if qf.get("evidence_kind", "advisory") != "verified":
+                sev = Severity.INFO
             findings.append(UnifiedFinding(
                 agent=agent_name,
                 severity=sev,
-                title=qf.get("rule_violated", "quality issue"),
+                title=("Advisory: " if qf.get("evidence_kind", "advisory") != "verified" else "") + qf.get("rule_violated", "quality issue"),
                 detail=qf.get("explanation", ""),
                 file_path=qf.get("file_path"),
                 line=qf.get("line"),
                 category=qf.get("rule_violated", ""),
+                evidence={"kind": qf.get("evidence_kind", "advisory"), "symbol": qf.get("symbol"), "source_file": qf.get("source_file"), "cited_passage": qf.get("cited_passage"), "standards_version": state.get("standards_version")},
             ))
 
 
@@ -187,7 +303,7 @@ def _aggregate_test_gap(
 ) -> None:
     agent_name = "test_gap"
     notes = state.get("agent_notes", {}).get(agent_name, [])
-    is_failed = any(n.startswith("Agent failed:") for n in notes)
+    outcome = _agent_outcome(state, agent_name)
 
     tg_data = state.get("test_gap_result", {}).get(agent_name, {})
     gaps = tg_data.get("gaps", [])
@@ -196,13 +312,13 @@ def _aggregate_test_gap(
     drafted_by_func: dict[str, dict] = {}
     for dt in drafted_tests:
         if isinstance(dt, dict) and dt.get("imports_valid", False):
-            drafted_by_func[dt.get("target_function", "")] = dt
+            drafted_by_func[(dt.get("target_file", ""), dt.get("target_function", ""))] = dt
 
     statuses.append(AgentStatus(
         name=agent_name,
-        succeeded=not is_failed,
+        outcome=outcome,
         finding_count=len(gaps),
-        error_message=notes[0] if is_failed and notes else None,
+        error_message=_first_note(notes) if outcome is not AgentOutcome.OK else None,
     ))
 
     for gap in gaps:
@@ -219,11 +335,12 @@ def _aggregate_test_gap(
         else:
             sev = Severity.LOW
 
-        draft = drafted_by_func.get(func_name)
+        qualified = (func_info.get("class_name") + "." if func_info.get("class_name") else "") + func_name
+        draft = drafted_by_func.get((func_info.get("file_path", ""), qualified))
         findings.append(UnifiedFinding(
             agent=agent_name,
             severity=sev,
-            title=f"Untested: {func_name}",
+            title=f"No direct test reference: {func_name}",
             detail=f"Risk score: {risk_score}/10",
             file_path=func_info.get("file_path"),
             line=func_info.get("start_line"),
@@ -240,7 +357,7 @@ def _aggregate_documentation(
 ) -> None:
     agent_name = "documentation"
     notes = state.get("agent_notes", {}).get(agent_name, [])
-    is_failed = any(n.startswith("Agent failed:") for n in notes)
+    outcome = _agent_outcome(state, agent_name)
 
     doc_data = state.get("doc_result", {}).get(agent_name, {})
     flagged = doc_data.get("flagged_functions", [])
@@ -249,13 +366,13 @@ def _aggregate_documentation(
     drafted_by_func: dict[str, dict] = {}
     for dd in drafted_docs:
         if isinstance(dd, dict) and dd.get("params_valid", False):
-            drafted_by_func[dd.get("target_function", "")] = dd
+            drafted_by_func[(dd.get("target_file", ""), dd.get("target_function", ""))] = dd
 
     statuses.append(AgentStatus(
         name=agent_name,
-        succeeded=not is_failed,
+        outcome=outcome,
         finding_count=len(flagged),
-        error_message=notes[0] if is_failed and notes else None,
+        error_message=_first_note(notes) if outcome is not AgentOutcome.OK else None,
     ))
 
     for target in flagged:
@@ -266,7 +383,8 @@ def _aggregate_documentation(
         reason = target.get("reason", "missing")
 
         sev = Severity.MEDIUM if reason == "missing" else Severity.LOW
-        draft = drafted_by_func.get(func_name)
+        qualified = (func_info.get("class_name") + "." if func_info.get("class_name") else "") + func_name
+        draft = drafted_by_func.get((func_info.get("file_path", ""), qualified))
 
         findings.append(UnifiedFinding(
             agent=agent_name,
@@ -285,34 +403,30 @@ def format_pr_comment(
     report: AggregatedReport,
     pr_number: int,
     commit_sha: str = "",
+    merge_base_sha: str | None = None,
 ) -> str:
     """Render the aggregated report as a GitHub PR-comment markdown string."""
     lines: list[str] = []
     lines.append(f"## CodeGuardian Review — PR #{pr_number}")
     lines.append("")
 
-    # Status line
-    succeeded = sum(1 for s in report.agent_statuses if s.succeeded)
-    total = len(report.agent_statuses)
-    if succeeded == total:
-        status_text = f"Completed ({total}/{total} agents succeeded)"
-    else:
-        status_text = f"Completed ({succeeded}/{total} agents succeeded, {total - succeeded} failed)"
-    lines.append(f"**Status**: {status_text}")
+    lines.append(f"**Status**: {coverage_headline(report)}")
     if commit_sha:
         lines.append(f"**Commit**: `{commit_sha[:7]}`")
+    if merge_base_sha:
+        lines.append(f"**Merge base**: `{merge_base_sha}`")
     lines.append("")
 
     # Summary counts
     lines.append("### Summary")
     if not report.findings:
-        lines.append("No issues found.")
+        lines.append(no_findings_text(report))
     else:
         by_sev: dict[Severity, list[UnifiedFinding]] = {}
         for f in report.findings:
             by_sev.setdefault(f.severity, []).append(f)
 
-        for sev in [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO]:
+        for sev in Severity:
             group = by_sev.get(sev, [])
             if group:
                 agents_summary = _agent_breakdown(group)
@@ -320,6 +434,35 @@ def format_pr_comment(
 
         if report.fixable_count:
             lines.append(f"- Auto-fix available for {report.fixable_count} finding(s)")
+
+    partial, failed, unrecorded = [], [], []
+    for status in report.agent_statuses:
+        name = status.name.replace("_", " ").title()
+        category = _coverage_category(status)
+        if category == "partial":
+            partial.append(name)
+        elif category == "failed":
+            failed.append(f"{name} analysis failed.")
+        elif category == "not recorded":
+            unrecorded.append(f"{name} coverage was not recorded.")
+    if partial or failed or unrecorded:
+        warning = []
+        if len(partial) == 1:
+            warning.append(f"{partial[0]} has partial coverage.")
+        elif len(partial) == 2:
+            warning.append(f"{' and '.join(partial)} have partial coverage.")
+        elif partial:
+            warning.append(f"{', '.join(partial[:-1])}, and {partial[-1]} have partial coverage.")
+        warning.extend(failed)
+        warning.extend(unrecorded)
+        for status in report.agent_statuses:
+            if status.name == "test_gap":
+                drafts_failed = (status.coverage or {}).get("enrichment_counts", {}).get("failed", 0)
+                if drafts_failed == 1:
+                    warning.append("One Test Gap draft failed.")
+                elif drafts_failed > 1:
+                    warning.append(f"{drafts_failed} Test Gap drafts failed.")
+        lines.extend(["", f"> **Incomplete coverage.** {' '.join(warning)}"])
     lines.append("")
 
     # Findings table by severity
@@ -330,7 +473,7 @@ def format_pr_comment(
         lines.append("")
 
         by_sev_ordered: list[tuple[Severity, list[UnifiedFinding]]] = []
-        for sev in [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO]:
+        for sev in Severity:
             group = [f for f in report.findings if f.severity == sev]
             if group:
                 by_sev_ordered.append((sev, group))
@@ -343,7 +486,11 @@ def format_pr_comment(
             lines.append("|---|-------|------|---------|")
             for f in group:
                 loc = _format_location(f)
-                lines.append(f"| {idx} | {f.agent.replace('_', ' ').title()} | {loc} | {f.title}: {f.detail} |")
+                description = f"{f.title}: {f.detail}"
+                if (f.evidence or {}).get("ai_explanation"):
+                    description += f"\nAI triage ({f.evidence['ai_severity']}): {f.evidence['ai_explanation']}"
+                detail = html.escape(description).replace("|", "\\|").replace("\n", "<br>").replace("\r", "")
+                lines.append(f"| {idx} | {f.agent.replace('_', ' ').title()} | {loc.replace('|', '&#124;')} | {detail} |")
                 idx += 1
             lines.append("")
 
@@ -352,17 +499,38 @@ def format_pr_comment(
     lines.append("")
     lines.append("### Agent Status")
     lines.append("")
-    lines.append("| Agent | Status | Findings |")
-    lines.append("|-------|--------|----------|")
+    lines.append("| Agent | Analysis coverage | Findings |")
+    lines.append("|-------|-------------------|----------|")
     for s in report.agent_statuses:
-        status_icon = "✅" if s.succeeded else "❌"
+        category = _coverage_category(s)
+        label = "— No eligible files" if category is None else _COVERAGE_DISPLAY[category]
         extra = ""
         if s.scanner_info:
             extra = f" ({s.scanner_info})"
         elif s.error_message:
-            extra = f" ({s.error_message[:60]})"
-        lines.append(f"| {s.name.replace('_', ' ').title()} | {status_icon}{extra} | {s.finding_count} |")
+            extra = f" ({s.error_message[:80]})"
+        extra = html.escape(extra).replace("|", "&#124;").replace("\n", " ").replace("\r", "")
+        if category == "failed" and not s.coverage:
+            extra += " — Coverage not recorded"
+        count = s.finding_count
+        lines.append(
+            f"| {s.name.replace('_', ' ').title()} | {label}{extra} | {count} |"
+        )
     lines.append("")
+
+    if any(s.coverage for s in report.agent_statuses):
+        lines.extend(["### Coverage details", ""])
+        for status in report.agent_statuses:
+            metadata = status.coverage
+            if not metadata:
+                continue
+            lines.append(f"- {status.name}: {len(metadata['analyzed_files'])}/{len(metadata['eligible_files'])} eligible files analyzed; batches {metadata['batches']}; optional enrichment {metadata['enrichment']}.")
+            if "enrichment_counts" in metadata:
+                lines.append(f"  - Draft targets: {metadata['enrichment_counts']}")
+            for excluded in metadata["excluded_files"]:
+                text = html.escape(excluded["path"] + " — " + excluded["reason"]).replace("\n", " ")
+                lines.append(f"  - {text}")
+        lines.append("")
 
     # Auto-fix note
     if report.fixable_count:
@@ -390,8 +558,62 @@ def _agent_breakdown(findings: list[UnifiedFinding]) -> str:
 
 
 def _format_location(f: UnifiedFinding) -> str:
+    safe_path = html.escape(f.file_path or "").replace("`", "&#96;").replace("\n", " ").replace("\r", "")
     if f.file_path and f.line:
-        return f"`{f.file_path}:{f.line}`"
+        return f"`{safe_path}:{f.line}`"
     if f.file_path:
-        return f"`{f.file_path}`"
+        return f"`{safe_path}`"
     return "-"
+
+
+def aggregate_from_records(records: Iterable[Any]) -> AggregatedReport:
+    """Rank already-persisted findings using the same ordering as a live review.
+
+    ``aggregate()`` works from graph state, which only exists during a run. The
+    dashboard and the report endpoint work from database rows, and they must present
+    findings in exactly the order the PR comment used — so the ordering stays here,
+    in the module that defines it, rather than being reimplemented per consumer.
+
+    Args:
+        records: ORM ``Finding`` rows (anything exposing agent/severity/title/
+            detail/file_path/line/fix_data/id).
+
+    Returns:
+        An :class:`AggregatedReport` with ranked findings and no agent statuses;
+        callers supply statuses from their own source of truth.
+    """
+    findings: list[UnifiedFinding] = []
+    for record in records:
+        raw_fix = getattr(record, "fix_data", None)
+        if isinstance(raw_fix, str) and raw_fix:
+            try:
+                fix_data = json.loads(raw_fix)
+            except json.JSONDecodeError:
+                logger.warning(
+                    "Finding %s has unparseable fix_data; treating as not fixable.",
+                    getattr(record, "id", "?"),
+                )
+                fix_data = None
+        elif isinstance(raw_fix, dict):
+            fix_data = raw_fix
+        else:
+            fix_data = None
+
+        findings.append(
+            UnifiedFinding(
+                agent=record.agent,
+                severity=Severity.normalize(record.severity),
+                title=record.title,
+                detail=record.detail or "",
+                file_path=record.file_path,
+                line=record.line,
+                category=record.title,
+                fixable=fix_data is not None,
+                fix_data=fix_data,
+                record_id=getattr(record, "id", None),
+                evidence=json.loads(record.evidence) if getattr(record, "evidence", None) else None,
+            )
+        )
+
+    findings.sort(key=_sort_key)
+    return AggregatedReport(findings=findings, agent_statuses=[])

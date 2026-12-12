@@ -30,8 +30,9 @@ from backend.agents.state import (
     DocTarget,
     DraftedDocstring,
     FunctionInfo,
+    AgentOutcome,
 )
-from backend.tools.llm_client import LLMClient, LLMConfigError, LLMError
+from backend.tools.llm_client import LLMBudgetError, LLMClient, LLMConfigError, LLMError
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,7 @@ class DocumentationAgent:
         file_reader_fn: FileReaderFn | None = None,
     ) -> None:
         self._llm = llm_client
+        self._analysis_errors = []
         self._llm_provided = llm_client is not None
         self._read_file = file_reader_fn or _default_file_reader
 
@@ -96,12 +98,16 @@ class DocumentationAgent:
             DocAgentResult with flagged functions and optionally drafted docstrings.
         """
         result = DocAgentResult()
+        self._analysis_errors = []
 
         if not diff.strip():
             result.notes.append("Empty diff; nothing to analyze.")
             return result
 
-        python_files = [f for f in changed_files if f.endswith(".py")]
+        from backend.services.agent_coverage import current
+        coverage = current.get()
+        python_files = [f for f in changed_files if f.endswith(".py") and
+                        (coverage is None or f in coverage.eligible_files)]
         if not python_files:
             result.notes.append(
                 "No Python files changed; documentation analysis skipped."
@@ -113,6 +119,9 @@ class DocumentationAgent:
             python_files, hunks, workspace_path
         )
 
+        if self._analysis_errors:
+            result.outcome = AgentOutcome.DEGRADED
+            result.notes.extend(self._analysis_errors)
         if not targets:
             result.notes.append(
                 "All modified public functions have adequate documentation."
@@ -120,7 +129,15 @@ class DocumentationAgent:
             return result
 
         result.flagged_functions = targets
-        self._draft_docstrings(targets, result)
+        from backend.tools.review_budget import optional_draft_budget
+        if targets:
+            with optional_draft_budget() as allowed:
+                if allowed:
+                    self._draft_docstrings(targets, result)
+                else:
+                    from backend.services.agent_coverage import enrichment_observed
+                    enrichment_observed("skipped", len(targets))
+                    result.notes.append("Docstring drafts skipped to preserve the review budget.")
         return result
 
     def _extract_functions_needing_docs(
@@ -137,16 +154,21 @@ class DocumentationAgent:
             if not file_hunks:
                 continue
 
-            abs_path = os.path.join(workspace_path, file_path)
             try:
+                from backend.agents._validation import safe_workspace_path
+                abs_path = str(safe_workspace_path(workspace_path, file_path))
                 source = self._read_file(abs_path)
-            except (OSError, IOError) as exc:
+            except (OSError, ValueError) as exc:
+                self._analysis_errors.append(f"Could not read {file_path}.")
                 logger.warning("Cannot read %s: %s", file_path, exc)
                 continue
 
             try:
                 tree = ast.parse(source, filename=file_path)
+                from backend.services.agent_coverage import observed
+                observed([file_path])
             except SyntaxError as exc:
+                self._analysis_errors.append(f"Could not parse {file_path}.")
                 logger.warning("Cannot parse %s: %s", file_path, exc)
                 continue
 
@@ -233,7 +255,7 @@ class DocumentationAgent:
         if len(body) > 2:
             return False
         non_self_params = [
-            arg.arg for arg in node.args.args
+            arg.arg for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs + ([node.args.vararg] if node.args.vararg else []) + ([node.args.kwarg] if node.args.kwarg else [])
             if arg.arg not in ("self", "cls")
         ]
         return len(non_self_params) == 0
@@ -245,7 +267,7 @@ class DocumentationAgent:
             return []
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return [
-                arg.arg for arg in node.args.args
+                arg.arg for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs + ([node.args.vararg] if node.args.vararg else []) + ([node.args.kwarg] if node.args.kwarg else [])
                 if arg.arg not in ("self", "cls")
             ]
         return []
@@ -300,14 +322,19 @@ class DocumentationAgent:
         result: DocAgentResult,
     ) -> None:
         """Use the LLM to draft docstrings for flagged functions."""
+        from backend.services.agent_coverage import enrichment_observed
         llm = self._get_llm()
         if llm is None:
+            enrichment_observed("skipped", len(targets))
             result.notes.append(
                 "LLM not configured; returning flags without drafts."
             )
             return
 
-        for target in targets[:15]:
+        if len(targets) > 15:
+            enrichment_observed("skipped", len(targets) - 15)
+            result.notes.append(f"Docstring drafting cap skipped {len(targets) - 15} eligible targets.")
+        for index, target in enumerate(targets[:15]):
             fn = target.function
             user_prompt = (
                 f"Function name: {fn.name}\n"
@@ -324,9 +351,16 @@ class DocumentationAgent:
                 raw_response = llm.complete(
                     system_prompt=_SYSTEM_PROMPT,
                     user_prompt=user_prompt,
+                    max_tokens=384,
                     json_mode=True,
                 )
+            except LLMBudgetError:
+                enrichment_observed("skipped", min(len(targets), 15) - index)
+                result.notes.append("Remaining optional drafts skipped after the drafting budget was exhausted.")
+                break
             except LLMError as exc:
+                from backend.services.agent_coverage import enrichment_failed
+                enrichment_failed()
                 logger.warning("LLM draft failed for %s: %s", fn.name, exc)
                 result.notes.append(
                     f"LLM draft failed for '{fn.name}' ({type(exc).__name__})."
@@ -335,7 +369,11 @@ class DocumentationAgent:
 
             draft = self._validate_drafted_docstring(raw_response, target)
             if draft is not None:
+                enrichment_observed("completed")
                 result.drafted_docstrings.append(draft)
+            else:
+                enrichment_observed("failed")
+                result.notes.append(f"Docstring draft for '{fn.name}' rejected by validation.")
 
     def _validate_drafted_docstring(
         self,
@@ -351,9 +389,10 @@ class DocumentationAgent:
             return None
 
         docstring = parsed.get("docstring", "")
-        params_documented = parsed.get("params_documented", [])
+        from backend.agents._validation import extract_documented_params
+        params_documented = list(extract_documented_params(docstring)) if isinstance(docstring, str) else []
 
-        if not docstring.strip():
+        if not isinstance(docstring, str) or not docstring.strip():
             return None
 
         # Anti-hallucination check 1: function must be in flagged list
@@ -373,7 +412,7 @@ class DocumentationAgent:
                     return None
 
         return DraftedDocstring(
-            target_function=target.function.name,
+            target_function=(target.function.class_name + "." if target.function.class_name else "") + target.function.name,
             target_file=target.function.file_path,
             docstring=docstring,
             params_valid=True,
@@ -383,7 +422,7 @@ class DocumentationAgent:
         if self._llm is not None:
             return self._llm
         try:
-            self._llm = LLMClient()
+            self._llm = LLMClient(repository_input=True)
         except LLMConfigError as exc:
             logger.warning("LLM not configured; skipping doc drafts: %s", exc)
             return None

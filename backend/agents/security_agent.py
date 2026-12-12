@@ -10,15 +10,33 @@ scanner output. Hard rules enforced here (see ``RULES.md`` #5, #6, #9):
 * If a scanner fails, the agent still returns the results of the scanners that
   succeeded, clearly marking which failed and why. One broken tool never fails the
   whole review.
+
+The scanners themselves are directory-oriented and always cover the whole workspace.
+Their raw findings are then narrowed to the diff hunks of the PR under review:
+without that, reviewing a PR against any repository that already contains code
+reports the entire pre-existing backlog as though this PR had introduced it. Findings
+outside the diff are simply out of scope for this review — they are not errors, and
+they never fail the run.
+
+Scanner paths are also normalized to workspace-relative form as soon as they arrive.
+Bandit and Semgrep echo back the absolute path they were handed, which is a
+throwaway temp checkout directory; left alone it is persisted to the database and
+published in a public PR comment, where it is both meaningless to readers and a
+needless disclosure of the review host's filesystem layout.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 
+from backend.agents._diff_utils import function_overlaps_diff, parse_diff_hunks
 from backend.agents.state import (
+    AgentOutcome,
     ScannerStatus,
     SecurityAgentResult,
     TriagedFinding,
@@ -73,9 +91,23 @@ class SecurityAgent:
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
-    def run(self, workspace_path: str) -> SecurityAgentResult:
-        """Scan ``workspace_path`` and return a triaged, typed result."""
+    def run(self, workspace_path: str, diff: str | None = None) -> SecurityAgentResult:
+        """Scan ``workspace_path`` and return a triaged, typed result.
+
+        Args:
+            workspace_path: Root of the PR checkout, handed to every scanner as-is.
+            diff: Unified PR diff. An empty diff has no changed lines.
+                None is reserved for explicit standalone workspace scans.
+        """
         result = SecurityAgentResult()
+        try:
+            hunks_by_file = self._parse_scope(diff)
+        except ValueError:
+            result.mark_degraded("The PR diff could not be parsed; security scan scope is unavailable.")
+            return result
+        if hunks_by_file == {}:
+            result.notes.append("No analyzable changed lines in the PR diff.")
+            return result
 
         # 1. Run every scanner, tolerating individual failures.
         for scanner, runner in self._runners.items():
@@ -83,15 +115,31 @@ class SecurityAgent:
                 findings = runner(workspace_path)
             except ScannerError as exc:
                 logger.warning("Scanner '%s' failed: %s", scanner, exc)
+                partial = self._normalize_finding_paths(getattr(exc, "partial_findings", []), workspace_path)
+                if hunks_by_file is not None:
+                    partial = self._scope_to_diff(scanner, partial, workspace_path, hunks_by_file)
+                result.raw_findings.extend(partial)
                 result.scanner_statuses.append(
                     ScannerStatus(
                         scanner=scanner,
                         ok=False,
                         error=str(exc),
                         error_type=type(exc).__name__,
+                        finding_count=len(partial),
                     )
                 )
                 continue
+
+            # 2. Normalize paths before anything downstream sees, stores, or
+            #    publishes them.
+            findings = self._normalize_finding_paths(findings, workspace_path)
+
+            # 3. Narrow to the PR's diff hunks.
+            if hunks_by_file is not None:
+                findings = self._scope_to_diff(
+                    scanner, findings, workspace_path, hunks_by_file
+                )
+
             result.raw_findings.extend(findings)
             result.scanner_statuses.append(
                 ScannerStatus(scanner=scanner, ok=True, finding_count=len(findings))
@@ -102,15 +150,128 @@ class SecurityAgent:
                 "Scanner(s) failed and were skipped: "
                 + ", ".join(result.failed_scanners)
             )
+            if result.failed_scanners:
+                result.mark_degraded(
+                    f"{len(result.failed_scanners)}/{len(self._runners)} scanners "
+                    f"failed ({', '.join(result.failed_scanners)}); security coverage "
+                    f"is incomplete."
+                )
 
-        # 2. Nothing to triage -> return raw results (no LLM call).
+        # 4. Nothing to triage -> return raw results (no LLM call).
         if not result.raw_findings:
             result.notes.append("No raw findings; LLM triage skipped.")
             return result
 
-        # 3. Triage the raw findings with the LLM (never fail the review on error).
-        self._triage(result)
+        # 5. Triage the raw findings with the LLM (never fail the review on error).
+        try:
+            self._triage(result)
+        except Exception as exc:
+            logger.warning("Security enrichment stopped (%s).", type(exc).__name__)
+            result.mark_degraded("Security enrichment stopped before completion.")
+            result.notes.append(self._untriaged_note(result))
         return result
+
+    # ------------------------------------------------------------------ #
+    # Path normalization
+    # ------------------------------------------------------------------ #
+    @classmethod
+    def _normalize_finding_paths(
+        cls,
+        findings: list[RawFinding],
+        workspace_path: str,
+    ) -> list[RawFinding]:
+        """Rewrite every finding's path to workspace-relative POSIX form.
+
+        Only the path changes; the finding is otherwise the scanner's verbatim
+        output. The fingerprint is recomputed because it is derived from the path,
+        and this runs before triage so the fingerprints the LLM sees stay
+        self-consistent.
+        """
+        normalized: list[RawFinding] = []
+        for finding in findings:
+            rel_path = cls._workspace_relative(finding.file_path, workspace_path)
+            if rel_path == finding.file_path:
+                normalized.append(finding)
+                continue
+            normalized.append(
+                replace(finding, file_path=rel_path, fingerprint="")
+            )
+        return normalized
+
+    # ------------------------------------------------------------------ #
+    # Diff scoping
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _parse_scope(diff: str | None) -> dict[str, list[tuple[int, int]]] | None:
+        """Return changed lines, with None reserved for workspace scans."""
+        if diff is None:
+            return None
+        if not diff:
+            return {}
+        hunks = parse_diff_hunks(diff, include_deletions=False)
+        if not any(hunks.values()):
+            raise ValueError("The diff contains no readable changed lines.")
+        return hunks
+
+    @classmethod
+    def _scope_to_diff(
+        cls,
+        scanner: str,
+        findings: list[RawFinding],
+        workspace_path: str,
+        hunks_by_file: dict[str, list[tuple[int, int]]],
+    ) -> list[RawFinding]:
+        """Keep only the findings that land inside the PR's changed hunks.
+
+        Findings are filtered, never rewritten or synthesised, so everything that
+        survives is still verbatim scanner output (``RULES.md`` #5).
+        """
+        in_scope: list[RawFinding] = []
+        for finding in findings:
+            rel_path = cls._workspace_relative(finding.file_path, workspace_path)
+            hunks = hunks_by_file.get(rel_path) if rel_path else None
+            if not hunks:
+                continue
+            # A finding occupies a single line; reuse the shared overlap check by
+            # treating it as a one-line range.
+            if finding.line is None or function_overlaps_diff(
+                finding.line, finding.line, hunks
+            ):
+                in_scope.append(finding)
+
+        excluded = len(findings) - len(in_scope)
+        if excluded:
+            logger.info(
+                "Scanner '%s': %d finding(s) fall outside this PR's diff and are out "
+                "of scope for this review; %d retained.",
+                scanner,
+                excluded,
+                len(in_scope),
+            )
+        return in_scope
+
+    @staticmethod
+    def _workspace_relative(file_path: str | None, workspace_path: str) -> str | None:
+        """Normalize a scanner path to workspace-relative POSIX form.
+
+        Scanners disagree on path shape: Bandit and Semgrep echo back the absolute
+        path they were handed, while Gitleaks-in-Docker reports paths relative to its
+        bind mount. Diff headers are always repo-relative, so both are converted to
+        that form. Already-relative paths pass through unchanged, making this safe to
+        apply more than once.
+        """
+        if not file_path:
+            return None
+
+        candidate = Path(file_path)
+        if candidate.is_absolute() and workspace_path:
+            try:
+                candidate = Path(os.path.relpath(str(candidate), workspace_path))
+            except (ValueError, OSError):
+                # Different drive or an otherwise unusable path — use the raw value.
+                pass
+
+        return candidate.as_posix().lstrip("./")
 
     # ------------------------------------------------------------------ #
     # Internals
@@ -119,53 +280,102 @@ class SecurityAgent:
         if self._llm is not None:
             return self._llm
         try:
-            self._llm = LLMClient()
+            self._llm = LLMClient(repository_input=True)
         except LLMConfigError as exc:
             logger.warning("LLM not configured; skipping triage: %s", exc)
             return None
         return self._llm
 
     def _triage(self, result: SecurityAgentResult) -> None:
+        batches = []
+        current = []
+        size = 0
+        for finding in result.raw_findings:
+            length = len(json.dumps(finding.to_prompt_dict(), separators=(',', ':'))) + 1
+            if length > 5000:
+                result.mark_degraded("A scanner finding exceeds the triage input budget; raw evidence is retained.")
+                continue
+            if current and (size + length > 5000 or len(current) >= 8):
+                batches.append(current)
+                current, size = [], 0
+            current.append(finding)
+            size += length
+        if current:
+            batches.append(current)
+        for index, batch in enumerate(batches):
+            if index >= 20:
+                result.mark_degraded("Security triage batch limit reached; remaining raw evidence is retained.")
+                break
+            partial = SecurityAgentResult(raw_findings=batch)
+            self._triage_batch(partial)
+            result.triaged_findings.extend(partial.triaged_findings)
+            result.notes.extend(partial.notes)
+            if partial.outcome is not AgentOutcome.OK:
+                result.mark_degraded(partial.failure_reason or "Security triage incomplete.")
+
+    def _triage_batch(self, result: SecurityAgentResult) -> None:
         llm = self._get_llm()
         if llm is None:
-            result.notes.append("LLM triage skipped: client not configured.")
+            result.mark_degraded("LLM client is not configured; findings untriaged.")
+            result.notes.append(
+                "LLM triage skipped: client not configured. "
+                f"{self._untriaged_note(result)}"
+            )
             return
 
         by_fingerprint = {f.fingerprint: f for f in result.raw_findings}
         user_prompt = json.dumps(
-            [f.to_prompt_dict() for f in result.raw_findings], indent=2
+            [f.to_prompt_dict() for f in result.raw_findings], separators=(',', ':')
         )
 
         try:
             raw_response = llm.complete(
-                system_prompt=_SYSTEM_PROMPT, user_prompt=user_prompt
+                system_prompt=_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                max_tokens=1024,
             )
         except LLMError as exc:
-            logger.warning("LLM triage failed: %s", exc)
-            result.notes.append(f"LLM triage failed ({type(exc).__name__}); "
-                                "returning raw findings only.")
+            logger.warning("LLM triage failed (%s).", type(exc).__name__)
+            result.mark_degraded(
+                f"LLM triage failed ({type(exc).__name__}); "
+                f"{len(result.raw_findings)} scanner finding(s) left untriaged."
+            )
+            result.notes.append(
+                f"LLM triage failed ({type(exc).__name__}); "
+                f"{self._untriaged_note(result)}"
+            )
             return
 
         parsed = self._parse_llm_findings(raw_response)
         if parsed is None:
+            result.mark_degraded(
+                "LLM triage response was not usable JSON; "
+                f"{len(result.raw_findings)} scanner finding(s) left untriaged."
+            )
             result.notes.append(
-                "LLM triage response could not be parsed; raw findings only."
+                "LLM triage response could not be parsed; "
+                f"{self._untriaged_note(result)}"
             )
             return
 
         dropped = 0
+        seen = set()
         for item in parsed:
             fingerprint = item.get("fingerprint")
-            raw = by_fingerprint.get(fingerprint) if fingerprint else None
+            raw = by_fingerprint.get(fingerprint) if isinstance(fingerprint, str) else None
             if raw is None:
                 # Hallucinated / unmapped finding: drop it (hard rule).
                 dropped += 1
-                logger.warning(
-                    "Dropping unmapped LLM finding (fingerprint=%r) — not present in "
-                    "raw scanner output.",
-                    fingerprint,
-                )
                 continue
+            if fingerprint in seen:
+                continue
+            severity = item.get("triaged_severity")
+            explanation = item.get("explanation")
+            if not isinstance(severity, str) or Severity.normalize(severity) is Severity.UNKNOWN:
+                continue
+            if not isinstance(explanation, str) or not explanation.strip():
+                continue
+            seen.add(fingerprint)
             result.triaged_findings.append(
                 TriagedFinding(
                     fingerprint=raw.fingerprint,
@@ -174,8 +384,8 @@ class SecurityAgent:
                     file_path=raw.file_path,
                     line=raw.line,
                     original_severity=raw.severity,
-                    triaged_severity=Severity.normalize(item.get("triaged_severity")),
-                    explanation=str(item.get("explanation", "")).strip(),
+                    triaged_severity=Severity.normalize(severity),
+                    explanation=explanation.strip(),
                     priority=self._coerce_priority(item.get("priority")),
                 )
             )
@@ -185,6 +395,22 @@ class SecurityAgent:
                 f"Dropped {dropped} unverifiable LLM finding(s) not present in raw "
                 "scanner output."
             )
+        missing = set(by_fingerprint) - seen
+        if missing:
+            result.mark_degraded(f"{len(missing)} scanner finding(s) were omitted from triage.")
+            result.notes.append(self._untriaged_note(result))
+
+    @staticmethod
+    def _untriaged_note(result: SecurityAgentResult) -> str:
+        """Explain how deterministic findings are shown when enrichment is missing."""
+        count = len(result.raw_findings)
+        if not count:
+            return "no raw scanner findings to report."
+        scanners = sorted({f.scanner for f in result.raw_findings})
+        return (
+            f"{count} raw scanner finding(s) from {', '.join(scanners)} are available "
+            "in the report with their original scanner severity."
+        )
 
     @staticmethod
     def _coerce_priority(value: object) -> int:
@@ -223,6 +449,6 @@ class SecurityAgent:
         return None
 
 
-def run_security_agent(workspace_path: str) -> SecurityAgentResult:
+def run_security_agent(workspace_path: str, diff: str | None = None) -> SecurityAgentResult:
     """Convenience entry point using default (real) runners + LLM client."""
-    return SecurityAgent().run(workspace_path)
+    return SecurityAgent().run(workspace_path, diff)

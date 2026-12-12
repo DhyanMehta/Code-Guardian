@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+
 import pytest
 
+from backend.services.agent_coverage import Coverage
 from backend.agents.state import (
+    AgentOutcome,
     PRMetadata,
     ReviewState,
     TriagedFinding,
@@ -18,7 +22,79 @@ from backend.services.report_builder import (
     format_pr_comment,
     _sort_key,
 )
-from backend.tools.results import Severity
+from backend.services.review_service import _build_summary
+from backend.tools.results import RawFinding, Severity
+
+
+@pytest.mark.parametrize(
+    ("exceptions", "headline", "warning"),
+    [
+        ({}, "4 of 4 agents with complete coverage.", None),
+        (
+            {"quality": "partial", "test_gap": "partial", "documentation": "partial"},
+            "1 of 4 agents with complete coverage. 3 partial.",
+            "Quality, Test Gap, and Documentation have partial coverage. One Test Gap draft failed.",
+        ),
+        ({"test_gap": "failed"}, "3 of 4 agents with complete coverage. 1 failed.", "Test Gap analysis failed."),
+        ({"quality": "partial"}, "3 of 4 agents with complete coverage. 1 partial.", "Quality has partial coverage."),
+        ({"test_gap": "not_applicable"}, "3 of 3 applicable agents with complete coverage.", None),
+    ],
+    ids=["all-complete", "durable", "test-gap-failed", "quality-partial", "not-applicable"],
+)
+def test_coverage_presentation_matches_saved_summary(exceptions, headline, warning):
+    outcomes = {"partial": AgentOutcome.DEGRADED, "failed": AgentOutcome.FAILED}
+    labels = {
+        "complete": "✅ Complete coverage",
+        "partial": "⚠️ Partial coverage",
+        "failed": "❌ Analysis failed",
+        "not_applicable": "— No eligible files",
+    }
+    statuses = []
+    for name in ("security", "quality", "test_gap", "documentation"):
+        category = exceptions.get(name, "complete")
+        coverage = Coverage(
+            execution="failed" if category == "failed" else "completed",
+            status="unknown" if category == "failed" else category,
+        )
+        if name == "test_gap" and category == "partial":
+            coverage.enrichment_counts["failed"] = 1
+        if exceptions == {"quality": "partial"} and name == "quality":
+            coverage.batches.update(completed=20, failed=14)
+        statuses.append(AgentStatus(name, outcomes.get(category, AgentOutcome.OK), coverage=asdict(coverage)))
+    report = AggregatedReport(agent_statuses=statuses)
+    markdown = format_pr_comment(report, pr_number=1)
+    headline = f"Review finished. {headline}"
+
+    assert f"**Status**: {headline}" in markdown.splitlines()
+    assert _build_summary(report).startswith(f"{headline} ")
+    assert "| Agent | Analysis coverage | Findings |" in markdown
+    assert [
+        line for line in markdown.splitlines()
+        if line.startswith(("| Security |", "| Quality |", "| Test Gap |", "| Documentation |"))
+    ] == [
+        f"| {status.name.replace('_', ' ').title()} | {labels[exceptions.get(status.name, 'complete')]} | 0 |"
+        for status in statuses
+    ]
+    warnings = [line for line in markdown.splitlines() if line.startswith("> **Incomplete coverage.")]
+    assert warnings == ([f"> **Incomplete coverage.** {warning}"] if warning else [])
+    if not exceptions:
+        assert "No issues found." in markdown
+        assert _build_summary(report) == f"{headline} No issues found."
+
+
+def test_untriaged_scanner_evidence_survives_with_original_severity():
+    state = _state_with_all_agents()
+    state["agent_outcomes"]["security"] = AgentOutcome.DEGRADED
+    state["triaged_findings"]["security"] = []
+    state["raw_findings"]["security"].append(state["raw_findings"]["security"][0])
+    report = aggregate(state)
+    rows = [finding for finding in report.findings if finding.agent == "security"]
+    assert len(rows) == 2
+    assert rows[0].severity is Severity.HIGH
+    assert rows[0].evidence["fingerprint"] == "fp1"
+    assert "ai_explanation" not in rows[0].evidence
+    markdown = format_pr_comment(report, 99)
+    assert "Scanner detail" in markdown and "Incomplete coverage" in markdown
 
 
 def _state_with_all_agents() -> ReviewState:
@@ -33,7 +109,10 @@ def _state_with_all_agents() -> ReviewState:
         ),
         "diff": "",
         "workspace_path": "/tmp/ws",
-        "raw_findings": {"security": []},
+        "raw_findings": {"security": [
+            RawFinding("semgrep", "sql-injection", "Scanner detail", Severity.HIGH, "src/app.py", 42, "fp1"),
+            RawFinding("bandit", "B105", "Scanner detail", Severity.MEDIUM, "src/auth.py", 18, "fp2"),
+        ]},
         "triaged_findings": {
             "security": [
                 TriagedFinding(
@@ -73,6 +152,12 @@ def _state_with_all_agents() -> ReviewState:
             "test_gap": ["2 gaps found"],
             "documentation": ["1 docstring missing"],
         },
+        "agent_outcomes": {
+            "security": AgentOutcome.OK.value,
+            "quality": AgentOutcome.OK.value,
+            "test_gap": AgentOutcome.OK.value,
+            "documentation": AgentOutcome.OK.value,
+        },
         "quality_result": {
             "quality": {
                 "findings": [
@@ -84,9 +169,12 @@ def _state_with_all_agents() -> ReviewState:
                         "severity": "medium",
                         "cited_passage": "Functions must not exceed 50 lines",
                         "source_file": "standards.md",
+                        "symbol": "long_helper",
                     }
                 ],
                 "notes": ["1 finding"],
+                "outcome": AgentOutcome.OK.value,
+                "failure_reason": None,
             }
         },
         "test_gap_result": {
@@ -168,6 +256,14 @@ def _state_with_all_agents() -> ReviewState:
     }
 
 
+def _quality_row(md: str) -> str:
+    """The Agent Status table row for the Quality agent."""
+    return next(
+        line for line in md.splitlines()
+        if line.startswith("| Quality ")
+    )
+
+
 class TestAggregation:
     def test_all_agents_produce_findings(self):
         state = _state_with_all_agents()
@@ -214,7 +310,7 @@ class TestAggregation:
         # execute_query has a valid drafted test, calculate has a valid docstring
         assert len(fixable) == 2
         fixable_titles = {f.title for f in fixable}
-        assert "Untested: execute_query" in fixable_titles
+        assert "No direct test reference: execute_query" in fixable_titles
         assert "Docstring missing: calculate" in fixable_titles
 
     def test_unfixable_when_imports_invalid(self):
@@ -243,13 +339,17 @@ class TestAggregation:
 
     def test_failed_agent_status(self):
         state = _state_with_all_agents()
+        state["agent_outcomes"]["quality"] = AgentOutcome.FAILED.value
         state["agent_notes"]["quality"] = ["Agent failed: ChromaDB unreachable"]
         state["quality_result"]["quality"]["findings"] = []
+        state["quality_result"]["quality"]["outcome"] = AgentOutcome.FAILED.value
+        state["quality_result"]["quality"]["failure_reason"] = "ChromaDB unreachable"
         report = aggregate(state)
 
         qual_status = next(s for s in report.agent_statuses if s.name == "quality")
+        assert qual_status.outcome is AgentOutcome.FAILED
         assert qual_status.succeeded is False
-        assert "Agent failed" in qual_status.error_message
+        assert "ChromaDB unreachable" in qual_status.error_message
 
     def test_empty_state_no_findings(self):
         state: ReviewState = {
@@ -269,7 +369,7 @@ class TestAggregation:
         assert report.findings == []
         assert len(report.agent_statuses) == 4
         for s in report.agent_statuses:
-            assert s.succeeded is True
+            assert s.succeeded is False
             assert s.finding_count == 0
 
     def test_test_gap_risk_score_to_severity(self):
@@ -279,8 +379,8 @@ class TestAggregation:
         tg_findings = [f for f in report.findings if f.agent == "test_gap"]
         # execute_query risk=8 → HIGH, helper risk=3 → LOW
         by_title = {f.title: f for f in tg_findings}
-        assert by_title["Untested: execute_query"].severity == Severity.HIGH
-        assert by_title["Untested: helper"].severity == Severity.LOW
+        assert by_title["No direct test reference: execute_query"].severity == Severity.HIGH
+        assert by_title["No direct test reference: helper"].severity == Severity.LOW
 
     def test_documentation_reason_to_severity(self):
         state = _state_with_all_agents()
@@ -289,6 +389,123 @@ class TestAggregation:
         doc_findings = [f for f in report.findings if f.agent == "documentation"]
         # "missing" → MEDIUM
         assert doc_findings[0].severity == Severity.MEDIUM
+
+
+# --------------------------------------------------------------------------- #
+# Agent status accuracy
+#
+# "0 findings" is ambiguous: clean for an agent that ran, unknown for one that
+# could not. The status must come from the structured outcome, never from note
+# text, which is written for humans and will be rephrased.
+# --------------------------------------------------------------------------- #
+
+
+class TestAgentStatusAccuracy:
+    def test_degraded_agent_is_not_reported_as_succeeded(self):
+        state = _state_with_all_agents()
+        state["agent_outcomes"]["quality"] = AgentOutcome.DEGRADED.value
+        state["quality_result"]["quality"]["findings"] = []
+        state["quality_result"]["quality"]["outcome"] = AgentOutcome.DEGRADED.value
+        state["quality_result"]["quality"]["failure_reason"] = (
+            "No coding-standards context retrieved: collection missing"
+        )
+        report = aggregate(state)
+
+        qual = next(s for s in report.agent_statuses if s.name == "quality")
+        assert qual.outcome is AgentOutcome.DEGRADED
+        assert qual.succeeded is False
+        assert "collection missing" in qual.error_message
+
+    def test_degraded_agent_never_renders_a_check_mark(self):
+        state = _state_with_all_agents()
+        state["agent_outcomes"]["quality"] = AgentOutcome.DEGRADED.value
+        state["quality_result"]["quality"]["findings"] = []
+        state["quality_result"]["quality"]["outcome"] = AgentOutcome.DEGRADED.value
+        state["quality_result"]["quality"]["failure_reason"] = "ChromaDB unreachable"
+        md = format_pr_comment(aggregate(state), pr_number=99)
+
+        row = _quality_row(md)
+        assert "\u2705" not in row  # no check mark
+        assert "\u26a0" in row  # warning sign
+        assert "Coverage not recorded" in row
+        assert "ChromaDB unreachable" in row
+        # A count of 0 would read as "clean"; it must not be shown as a number.
+        assert "| 0 |" in row
+
+    def test_failed_agent_never_renders_a_check_mark(self):
+        state = _state_with_all_agents()
+        state["agent_outcomes"]["quality"] = AgentOutcome.FAILED.value
+        state["quality_result"]["quality"]["findings"] = []
+        state["quality_result"]["quality"]["outcome"] = AgentOutcome.FAILED.value
+        md = format_pr_comment(aggregate(state), pr_number=99)
+
+        row = _quality_row(md)
+        assert "\u2705" not in row
+        assert "\u274c" in row
+        assert "failed" in row
+
+    def test_agent_that_ran_clean_shows_check_mark_and_zero(self):
+        state = _state_with_all_agents()
+        state["quality_result"]["quality"]["findings"] = []
+        state["agent_coverage"] = {"quality": asdict(Coverage(execution="completed", status="complete"))}
+        md = format_pr_comment(aggregate(state), pr_number=99)
+
+        row = _quality_row(md)
+        assert "\u2705" in row
+        assert "| 0 |" in row
+        assert "could not run" not in row
+
+    def test_note_wording_alone_does_not_mark_an_agent_failed(self):
+        """Status is structural: rephrasing a note must not change the outcome."""
+        state = _state_with_all_agents()
+        state["agent_notes"]["quality"] = ["Agent failed: totally different wording"]
+        report = aggregate(state)
+
+        qual = next(s for s in report.agent_statuses if s.name == "quality")
+        assert qual.outcome is AgentOutcome.OK
+        assert qual.succeeded is True
+
+    def test_status_line_distinguishes_degraded_from_failed(self):
+        state = _state_with_all_agents()
+        state["agent_outcomes"]["quality"] = AgentOutcome.DEGRADED.value
+        state["quality_result"]["quality"]["outcome"] = AgentOutcome.DEGRADED.value
+        state["agent_outcomes"]["test_gap"] = AgentOutcome.FAILED.value
+        md = format_pr_comment(aggregate(state), pr_number=99)
+
+        assert "0 of 4 agents with complete coverage. 1 failed. 3 not recorded." in md
+
+    def test_incomplete_review_is_called_out_next_to_the_counts(self):
+        state = _state_with_all_agents()
+        state["agent_outcomes"]["quality"] = AgentOutcome.DEGRADED.value
+        state["quality_result"]["quality"]["outcome"] = AgentOutcome.DEGRADED.value
+        md = format_pr_comment(aggregate(state), pr_number=99)
+
+        assert "Incomplete coverage" in md
+        assert "Quality" in md
+
+    def test_all_ok_has_no_incomplete_banner(self):
+        state = _state_with_all_agents()
+        state["agent_coverage"] = {
+            name: asdict(Coverage(execution="completed", status="complete"))
+            for name in state["agent_outcomes"]
+        }
+        md = format_pr_comment(aggregate(state), pr_number=99)
+        assert "Incomplete coverage" not in md
+
+    def test_security_degraded_when_every_scanner_failed(self):
+        state = _state_with_all_agents()
+        state["agent_outcomes"]["security"] = AgentOutcome.DEGRADED.value
+        state["triaged_findings"]["security"] = []
+        state["scanner_statuses"]["security"] = [
+            ScannerStatus(scanner="semgrep", ok=False, error="x", error_type="E"),
+            ScannerStatus(scanner="bandit", ok=False, error="x", error_type="E"),
+            ScannerStatus(scanner="gitleaks", ok=False, error="x", error_type="E"),
+        ]
+        md = format_pr_comment(aggregate(state), pr_number=99)
+
+        row = next(l for l in md.splitlines() if l.startswith("| Security "))
+        assert "\u2705" not in row
+        assert "\u26a0" in row
 
 
 class TestFormatPRComment:
@@ -352,15 +569,16 @@ class TestFormatPRComment:
         }
         report = aggregate(state)
         md = format_pr_comment(report, pr_number=1)
-        assert "No issues found" in md
+        assert "review incomplete" in md
 
     def test_partial_failure_shows_in_status(self):
         state = _state_with_all_agents()
+        state["agent_outcomes"]["security"] = AgentOutcome.FAILED.value
         state["agent_notes"]["security"] = ["Agent failed: semgrep not installed"]
         state["triaged_findings"]["security"] = []
         report = aggregate(state)
         md = format_pr_comment(report, pr_number=99)
-        assert "❌" in md
+        assert "\u274c" in md
 
     def test_summary_counts_by_severity(self):
         state = _state_with_all_agents()

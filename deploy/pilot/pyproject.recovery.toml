@@ -1,0 +1,5 @@
+[[tool.vercel.subscribers]]
+entrypoint = "backend.services.pilot_subscriber"
+
+[[tool.vercel.subscribers]]
+entrypoint = "backend.services.pilot_recovery_subscriber"
