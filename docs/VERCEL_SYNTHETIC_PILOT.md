@@ -25,8 +25,11 @@ drills that require additional executions. CG-HIST-01 and CG-HIST-02 remain
 unresolved. This runbook records no hosted qualification.
 
 Protected status includes `execution_budget`, `reserved`, `remaining`,
-`completed`, `failed`, `terminal_spent`, `pending_guest_cleanup` and
-`creation_unconfirmed`. The last field counts tracked guest operations without
+`completed`, `failed`, `terminal_spent`, `pending_guest_cleanup`,
+`creation_unconfirmed` and `executable_remaining`. `remaining` counts unspent
+reservations. `executable_remaining` counts fixtures still eligible to run.
+A pre-claim cancellation leaves its reservation unspent and closes the fixture.
+`creation_unconfirmed` counts tracked guest operations without
 accepted evidence and includes in-flight work. Check provider inventory to
 determine which guests actually existed.
 
@@ -173,9 +176,13 @@ interval and outages before accepting any unattended recovery objective.
 
 ## Hosted acceptance gates
 
-The pilot caps lifetime admissions at eight rows, publication at four attempts
-per generation, generations at three, and scan attempts at two per review.
-Start with two admitted fixtures and measure usage. The queue requests 30-minute
+The initial proof allows at most two lifetime operations, one per fixture.
+Each has one nonrefundable execution reservation. A fresh request key cannot
+reset it, and reconciliation cannot replace a spent execution. Allow one
+separate builder guest. Additional failure-injection scans require separate
+authorization. The generic dispatcher permits up to four publication attempts
+per generation and three generations. Those limits govern message recovery,
+not the initial pilot's execution budget. The queue requests 30-minute
 retention and the subscriber requests concurrency one and at most three platform
 deliveries. The guest requests two vCPUs, 4 GB memory, a 60-second lifetime,
 a 20-second scan timeout and a 64 KiB combined stream limit. Verify provider
@@ -213,16 +220,11 @@ public review routes disabled until the hosted evidence and release gates pass.
    the clean fixture has zero findings, and the finding fixture has one
    validated B101 finding. Verify the duplicate admission returns the same
    review and event and that redelivery preserves one committed result.
-4. In the disposable database only, exercise lost acknowledgement, expired
-   execution, competing deliveries, cancellation and exhausted retry budgets.
-   Capture attempt and generation counts, terminal status, and whether a
-   stale result was rejected. With the optional schedule active, leave an
-   event stranded after committing admission and record the first tick and
-   resulting terminal state without calling the operator route. Repeat across
-   an interrupted consumer and a lost acknowledgement, then disable the
-   schedule. Record whether a named guest was destroyed and whether the queue
-   actually retried a failed scheduled delivery. Operator recovery stays
-   classified as operator-triggered even when it succeeds.
+4. Qualify failure injection and scheduled recovery in separately authorized
+   disposable environments. Record attempt and generation counts, terminal
+   state, rejection of stale results, and guest cleanup. For scheduled
+   recovery, measure the first tick and record any retry, then disable the
+   schedule. Label operator-triggered recovery separately.
 5. For each fresh guest, record credential absence, DNS and connection denial,
    the pinned scanner version, the requested and enforced CPU/memory/disk
    limits, timeout, and cleanup status. Confirm that success, scanner failure,
@@ -256,20 +258,44 @@ if ($env:CG_VERCEL_PROTECTION_BYPASS) {
 }
 $origin = $env:CG_PILOT_URL.TrimEnd('/')
 Invoke-RestMethod "$origin/pilot/ready" -Headers $pilotHeaders
-$cases = @{}
-foreach ($fixture in @('clean', 'finding')) {
+function Invoke-PilotFixtureAdmission([string]$Fixture) {
     $requestHeaders = $pilotHeaders.Clone()
     $requestHeaders['Idempotency-Key'] = [guid]::NewGuid().ToString()
-    $request = @{ Uri = "$origin/pilot/fixtures/$fixture"; Headers = $requestHeaders; Method = 'Post' }
-    $cases[$fixture] = Invoke-RestMethod @request
+    $request = @{ Uri = "$origin/pilot/fixtures/$Fixture"; Headers = $requestHeaders; Method = 'Post' }
+    $admission = Invoke-RestMethod @request
     $repeat = Invoke-RestMethod @request
-    if ($repeat.review_id -ne $cases[$fixture].review_id -or $repeat.event_id -ne $cases[$fixture].event_id) {
+    if ($repeat.review_id -ne $admission.review_id -or $repeat.event_id -ne $admission.event_id) {
         throw 'Fixture admission lost idempotency.'
     }
+    return $admission
 }
+$clean = Invoke-PilotFixtureAdmission 'clean'
 Invoke-RestMethod "$origin/pilot/reconcile" -Method Post -Headers $pilotHeaders
 Invoke-RestMethod "$origin/pilot/status" -Headers $pilotHeaders
 ```
+
+Wait for clean delivery and validate its persisted evidence with the query
+below. Require one completed review with attempt 1 and zero findings. Compare
+the event-derived guest identity with the Sandbox inventory and confirm the
+guest is gone. Require `reserved=1`, `remaining=1`,
+`executable_remaining=1`, and zero active reviews, pending cleanup, uncertain
+creations and Queue rate-limit failures. Stop on any discrepancy, timeout or
+uncertain creation. The finding operation has not yet been admitted.
+
+Only after that operator gate passes, issue the following separate commands.
+This is an operator gate. The application permits either fixture to be
+admitted first.
+
+```powershell
+$finding = Invoke-PilotFixtureAdmission 'finding'
+Invoke-RestMethod "$origin/pilot/reconcile" -Method Post -Headers $pilotHeaders
+Invoke-RestMethod "$origin/pilot/status" -Headers $pilotHeaders
+```
+
+Verify exactly one persisted B101 finding, guest identity and cleanup, two
+spent reservations, zero executable capacity and zero unresolved guest
+operations. Check the event and guest inventory for any extra create request
+or guest and record usage before closing the proof.
 
 Use the Neon SQL editor on that staging branch. Run this read-only query for
 the two returned review IDs and retain only redacted operational metadata.

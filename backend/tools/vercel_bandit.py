@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import logging
 from contextlib import aclosing
 from datetime import timedelta
 from pathlib import PurePosixPath
@@ -11,6 +12,8 @@ import httpx
 
 from backend.tools.results import ScannerOutputError
 from backend.tools.sandbox_evidence import BanditSnapshot, MAX_OUTPUT_BYTES, validate_bandit_output
+
+logger = logging.getLogger(__name__)
 
 _SCANNER_PYTHON = "/opt/codeguardian-bandit/venv/bin/python"
 _WORKSPACE = "/tmp/codeguardian-fixture"
@@ -93,20 +96,33 @@ def guest_name(event_id: UUID) -> str:
     return f"codeguardian-bandit-{event_id.hex}"
 
 
+def _require_guest_identity(box, expected_name: str, project_id: str) -> None:
+    # An explicit returned project ID can override the SDK's default scope.
+    if getattr(box, "name", None) != expected_name or box.project_id not in (None, project_id):
+        logger.warning("Sandbox identity could not be verified for %s.", expected_name)
+        raise ValueError("Sandbox identity could not be verified.")
+
+
 async def scan(snapshot: BanditSnapshot, *, event_id: UUID, snapshot_id: str):
     """Scan static fixture bytes with an operator-approved offline Bandit snapshot."""
-    from vercel.sandbox import NetworkPolicy, SandboxClient, SandboxResources, SnapshotSource
+    from vercel.sandbox import (
+        NetworkPolicy, SandboxClient, SandboxResources, SandboxServiceOptions, SnapshotSource,
+    )
 
     budget = _Budget()
     stdout, stderr = _Output(budget, retain=True), _Output(budget, retain=False)
     client = SandboxClient.create(httpx_client_factory=single_creation_http_client)
     async with aclosing(client), asyncio.timeout(90):
-        async with client.create_sandbox(
-            name=guest_name(event_id), source=SnapshotSource(snapshot_id=snapshot_id),
+        name = guest_name(event_id)
+        project_id = (await SandboxServiceOptions().credentials_factory()).project_id
+        box = await client.create_sandbox(
+            name=name, source=SnapshotSource(snapshot_id=snapshot_id),
             persistent=False, network_policy=NetworkPolicy.deny_all(), env={}, ports=[], mounts={},
             resources=SandboxResources(vcpus=2, memory=4096),
             execution_time_limit=timedelta(seconds=60),
-        ) as box:
+        )
+        _require_guest_identity(box, name, project_id)
+        try:
             preflight = await box.run_command(
                 _SCANNER_PYTHON, ["-I", "-c", _PREFLIGHT], sudo=False,
                 env={"RES_OPTIONS": "attempts:1 timeout:1"}, kill_after=8, stdout=stderr, stderr=stderr,
@@ -122,6 +138,9 @@ async def scan(snapshot: BanditSnapshot, *, event_id: UUID, snapshot_id: str):
                 _SCANNER_PYTHON, ["-I", "-m", "bandit", "-r", ".", "-f", "json", "-q", "--ignore-nosec"],
                 cwd=_WORKSPACE, sudo=False, env={}, kill_after=20, stdout=stdout, stderr=stderr,
             )
+        finally:
+            _require_guest_identity(box, name, project_id)
+            await box.destroy()
     return validate_bandit_output(snapshot, result.returncode, stdout.getvalue())
 
 
@@ -132,7 +151,9 @@ async def destroy_guest(event_id: UUID, name: str) -> None:
         raise ValueError("Sandbox name does not match the durable event.")
     async with asyncio.timeout(8):
         try:
+            project_id = (await sandbox.SandboxServiceOptions().credentials_factory()).project_id
             box = await sandbox.get_sandbox(name=name)
+            _require_guest_identity(box, name, project_id)
             await box.destroy()
         except Exception as exc:
             # A nonpersistent VM may already be gone by reconciliation time.

@@ -16,7 +16,9 @@ from vercel.sandbox import (
 
 from backend import pilot_app  # exercise imports against the pilot dependencies
 from backend.services import pilot_recovery_subscriber, pilot_subscriber
-from backend.tools.vercel_bandit import SandboxCreationAlreadySent, single_creation_http_client
+from backend.tools.vercel_bandit import (
+    SandboxCreationAlreadySent, destroy_guest, guest_name, scan, single_creation_http_client,
+)
 
 
 async def verify_creation_transport():
@@ -96,6 +98,106 @@ async def verify_creation_transport():
         print(f"Sandbox {case}: {count} forwarded create request")
 
 
+async def verify_create_identity():
+    from vercel import sandbox
+
+    async def credentials():
+        return SandboxCredentials("offline-only", "team_fixture", "prj_fixture")
+
+    seen = []
+
+    async def reply(request):
+        seen.append((request.method, request.url.path))
+        return httpx.Response(200, json={"sandbox": {
+            "name": "different-fixture", "currentSessionId": "sbx_fixture", "status": "running",
+        }})
+
+    options = SandboxServiceOptions(credentials_factory=credentials)
+    client = SandboxClient.create(
+        options=options,
+        httpx_client_factory=lambda: single_creation_http_client(httpx.MockTransport(reply)),
+    )
+    with (
+        patch.object(SandboxClient, "create", return_value=client),
+        patch.object(sandbox, "SandboxServiceOptions", return_value=options),
+    ):
+        try:
+            await scan(pilot_app.fixture_snapshot("clean"), event_id=uuid4(), snapshot_id="snap_fixture")
+        except ValueError as exc:
+            assert str(exc) == "Sandbox identity could not be verified."
+        else:
+            raise AssertionError("Scanner accepted a mismatched created guest.")
+    assert seen == [("POST", "/api/v3/sandboxes")]
+    print("Sandbox create returned a mismatched identity: 0 DELETE requests")
+
+
+async def verify_cleanup_identity():
+    from vercel import sandbox
+    from vercel.sandbox import SandboxApiError, SandboxResponseError
+
+    async def credentials():
+        return SandboxCredentials("offline-only", "team_fixture", "prj_fixture")
+
+    event = uuid4()
+    name = guest_name(event)
+    for case in ("matched", "wrong", "wrong_project", "missing", "malformed", 404, 503, "timeout", "invalid_input"):
+        seen = []
+        present = True
+
+        async def reply(request):
+            nonlocal present
+            assert request.url.path == f"/api/v2/sandboxes/{name}"
+            seen.append(request.method)
+            if request.method == "DELETE":
+                present = False
+            elif case == "timeout":
+                await asyncio.Event().wait()
+            elif case in (404, 503) or not present:
+                return httpx.Response(case if isinstance(case, int) else 404, json={"error": {"message": "offline"}})
+            payload = {"name": name, "currentSessionId": "sbx_fixture", "status": "running"}
+            if case == "wrong":
+                payload["name"] = "different-fixture"
+            if case == "wrong_project":
+                payload["projectId"] = "prj_other_fixture"
+            if case == "missing":
+                del payload["name"]
+            if case == "malformed":
+                payload["name"] = []
+            return httpx.Response(200, json={"sandbox": payload})
+
+        client = SandboxClient.create(
+            options=SandboxServiceOptions(credentials_factory=credentials),
+            httpx_client_factory=lambda: single_creation_http_client(httpx.MockTransport(reply)),
+        )
+        async with aclosing(client):
+            with (
+                patch.object(sandbox, "get_sandbox", client.get_sandbox),
+                patch.object(sandbox, "SandboxServiceOptions", lambda: SandboxServiceOptions(credentials_factory=credentials)),
+            ):
+                expected = {
+                    "wrong": ValueError, "wrong_project": ValueError,
+                    "missing": SandboxResponseError, "malformed": SandboxResponseError,
+                    503: SandboxApiError, "timeout": TimeoutError, "invalid_input": ValueError,
+                }.get(case)
+                try:
+                    cleanup = destroy_guest(event, "invalid" if case == "invalid_input" else name)
+                    if case == "timeout":
+                        await asyncio.wait_for(cleanup, timeout=0.1)
+                    else:
+                        await cleanup
+                except Exception as exc:
+                    assert expected is not None and isinstance(exc, expected), (case, type(exc).__name__)
+                    if case == 503:
+                        assert exc.status_code == 503
+                else:
+                    assert expected is None, case
+                if case == "matched":
+                    await destroy_guest(event, name)
+        assert seen.count("DELETE") == (1 if case == "matched" else 0)
+        assert bool(seen) == (case != "invalid_input")
+        print(f"Sandbox cleanup {case}: {seen.count('DELETE')} DELETE requests")
+
+
 async def verify():
     assert pilot_app.app
     assert NetworkPolicy.deny_all()
@@ -168,4 +270,6 @@ async def verify():
 if __name__ == "__main__":
     asyncio.run(verify())
     asyncio.run(verify_creation_transport())
+    asyncio.run(verify_cleanup_identity())
+    asyncio.run(verify_create_identity())
     print("Pinned Sandbox types and embedded Queue subscriber passed.")

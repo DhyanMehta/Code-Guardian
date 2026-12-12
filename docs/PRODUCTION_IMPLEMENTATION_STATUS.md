@@ -221,7 +221,7 @@ Runtime Gitleaks commit `356249ff7c93f4c478b64d4a6adf597aeedc5642`.
   authenticated collaborator, live permission, the recorded proposal SHA,
   and the current reviewed PR head. The update is conditional on the original
   proposal still being pending. There is no merge.
-- No migration was added. Alembic head remains `e2a63d91ca44`. Phase 2's
+- At that checkpoint, no migration was added and the Alembic head was `e2a63d91ca44`. Phase 2's
   hosted isolation, quota and recovery gates remain open, as does the release
   secret gate. The public review intake remains disabled. Phase 4 awaits the
   remaining Phase 3 local acceptance work.
@@ -286,7 +286,7 @@ Local scanner contract commit `c368e250d197e7942f14542b174d51ab2ee57d42`.
   scanner opt-ins passed 629 tests with four collection warnings. The tests
   cover a lost publish receipt, simultaneous claims, late results, cancellation,
   lost delivery redrive and protected admission through persisted fixture
-  evidence with mocked provider boundaries. Current Alembic head is
+  evidence with mocked provider boundaries. The Alembic head at that checkpoint was
   `e2a63d91ca44`.
 - Hosted entitlement, private subscriber invocation, restore from the trusted
   scanner snapshot, actual DNS/HTTPS denial, resource boundaries and cleanup

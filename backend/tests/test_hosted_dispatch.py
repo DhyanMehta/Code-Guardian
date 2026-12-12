@@ -160,6 +160,7 @@ def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch)
     monkeypatch.setenv("HOSTED_PILOT_TOKEN", token)
     assert client.post("/pilot/reconcile").status_code == 401
     assert client.get("/pilot/status").status_code == 401
+    assert client.get("/pilot/status", headers={"authorization": "Bearer wrong-token"}).status_code == 401
     assert client.get("/pilot/ready").status_code == 401
     headers = {"authorization": f"Bearer {token}", "idempotency-key": str(uuid4())}
     monkeypatch.setenv("HOSTED_PILOT_BANDIT_SNAPSHOT", "")
@@ -202,7 +203,7 @@ def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch)
     assert len(scans) == 1
     assert client.get("/pilot/status", headers=headers).json() == {
         "active": 0, "oldest_active_at": None, "queue_rate_limited": 0,
-        "execution_budget": 2, "reserved": 1, "remaining": 1,
+        "execution_budget": 2, "reserved": 1, "remaining": 1, "executable_remaining": 1,
         "completed": 1, "failed": 0, "terminal_spent": 0,
         "pending_guest_cleanup": 0, "creation_unconfirmed": 0,
     }
@@ -228,7 +229,8 @@ def test_pilot_rejects_non_preview_deployments_before_opening_database(monkeypat
     monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: pytest.fail("Disabled pilot accessed database"))
     headers = {"authorization": f"Bearer {token}", "idempotency-key": str(uuid4())}
     client = TestClient(pilot_app.app)
-    for method, path in (("GET", "/pilot/ready"), ("POST", "/pilot/fixtures/clean"),
+    for method, path in (("GET", "/pilot/ready"), ("GET", "/pilot/status"),
+                         ("POST", "/pilot/fixtures/clean"),
                          ("POST", "/pilot/reconcile"), ("POST", "/pilot/reviews/1/cancel")):
         assert client.request(method, path, headers=headers).status_code == 503
 
@@ -530,3 +532,114 @@ def test_initial_pilot_can_redrive_a_delivery_before_reservation(pg, monkeypatch
     with sessions() as db:
         review = db.get(Review, admission["review_id"])
         assert (review.status, review.dispatch_generation, review.attempt) == ("completed", 2, 1)
+
+
+def test_pilot_status_uses_one_snapshot_across_completion_and_reconciliation(pg, monkeypatch):
+    from sqlalchemy import event
+    from uuid import uuid4
+    from backend import pilot_app
+    from backend.services import hosted_pilot
+
+    engine, sessions, _ = pg
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: sessions)
+    monkeypatch.setattr(pilot_app, "configured_snapshot", lambda: "snap_fixture")
+    clean = pilot_app.admit_fixture("clean", uuid4())
+    finding = pilot_app.admit_fixture("finding", uuid4())
+    assert pilot_app.pilot_status()["active"] == 2
+    claim_options = dict(repository=hosted_pilot.PILOT_REPOSITORY, single_attempt_fixtures=(1, 2))
+    clean_job = dispatch.claim(sessions, clean["event_id"], **claim_options)
+    status = pilot_app.pilot_status()
+    assert (status["active"], status["reserved"], status["executable_remaining"]) == (2, 1, 1)
+    finding_job = dispatch.claim(sessions, finding["event_id"], **claim_options)
+    assert dispatch.remember_sandbox(sessions, finding_job, "fixture-guest")
+    with sessions.begin() as db:
+        expired(db, Review, finding["review_id"], execution_lease_until=timedelta(seconds=1))
+
+    selects = []
+
+    def after_select(_conn, _cursor, statement, *_):
+        if not statement.lstrip().upper().startswith("SELECT"):
+            return
+        selects.append(statement)
+        if len(selects) == 1:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                def transition():
+                    assert dispatch.finish(sessions, clean_job, evidence="{}")
+                    assert dispatch.reconcile(sessions, repository=hosted_pilot.PILOT_REPOSITORY,
+                                              single_attempt=True) == 1
+
+                pool.submit(transition).result(timeout=10)
+
+    # Count just the status caller's SQL. The concurrent writer uses another connection.
+    from threading import get_ident
+    reader = get_ident()
+
+    def reader_query(*args):
+        if get_ident() == reader:
+            after_select(*args)
+
+    event.listen(engine, "after_cursor_execute", reader_query)
+    try:
+        before = pilot_app.pilot_status()
+    finally:
+        event.remove(engine, "after_cursor_execute", reader_query)
+    assert len(selects) == 1
+    assert (before["active"], before["completed"], before["failed"]) == (2, 0, 0)
+    assert (before["reserved"], before["remaining"], before["executable_remaining"]) == (2, 0, 0)
+    after = pilot_app.pilot_status()
+    assert (after["active"], after["completed"], after["failed"], after["terminal_spent"]) == (0, 1, 1, 1)
+    assert (after["creation_unconfirmed"], after["pending_guest_cleanup"]) == (1, 1)
+
+
+def test_pilot_status_pre_execution_cancellation_is_unspent_but_unavailable(pg, monkeypatch):
+    from uuid import uuid4
+    from backend import pilot_app
+
+    _, sessions, _ = pg
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: sessions)
+    monkeypatch.setattr(pilot_app, "configured_snapshot", lambda: "snap_fixture")
+    for fixture in ("clean", "finding"):
+        review = pilot_app.admit_fixture(fixture, uuid4())
+        assert pilot_app.cancel_fixture(review["review_id"]) == {"cancelled": True}
+    status = pilot_app.pilot_status()
+    assert (status["active"], status["terminal_spent"], status["reserved"]) == (0, 0, 0)
+    assert (status["remaining"], status["executable_remaining"]) == (2, 0)
+
+
+@pytest.mark.parametrize("clean_passes", [False, True])
+def test_sequential_operator_proof_only_dispatches_finding_after_clean_gate(pg, monkeypatch, clean_passes):
+    import asyncio
+    from uuid import uuid4
+    from backend import pilot_app
+    from backend.services import hosted_pilot
+
+    _, sessions, _ = pg
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: sessions)
+    monkeypatch.setattr(pilot_app, "configured_snapshot", lambda: "snap_fixture")
+    published = []
+    monkeypatch.setattr(hosted_pilot, "publish_event", published.append)
+
+    async def scanner(*args, **kwargs):
+        if not clean_passes:
+            raise TimeoutError("uncertain synthetic creation")
+        return []
+
+    clean = pilot_app.admit_fixture("clean", uuid4())
+    asyncio.run(hosted_pilot.recover_pilot(sessions))
+    assert published == [clean["event_id"]]
+    operation = hosted_pilot.consume(sessions, published[0], snapshot_id="snap_fixture", scanner=scanner)
+    if clean_passes:
+        asyncio.run(operation)
+    else:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            asyncio.run(operation)
+    status = pilot_app.pilot_status()
+    # The operator also checks hosted result and guest inventory outside this local test.
+    if (status["completed"], status["creation_unconfirmed"], status["pending_guest_cleanup"]) == (1, 0, 0):
+        finding = pilot_app.admit_fixture("finding", uuid4())
+        asyncio.run(hosted_pilot.recover_pilot(sessions))
+        assert published == [clean["event_id"], finding["event_id"]]
+    else:
+        asyncio.run(hosted_pilot.recover_pilot(sessions))
+        assert published == [clean["event_id"]]
+    assert (len(published) == 2) == clean_passes

@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse
 from alembic.util import CommandError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -111,37 +111,41 @@ async def reconcile_pilot():
 def pilot_status():
     sessions = pilot_sessions()
     scoped = (Review.installation_id == INSTALLATION_ID, Review.repo_id == REPO_ID, Review.executor == "hosted")
-    with sessions.begin() as db:
-        active, oldest = db.execute(select(func.count(), func.min(Review.created_at)).where(
-            *scoped, Review.status.in_(("pending", "running")),
-        )).one()
-        reserved = db.scalar(select(func.count(func.distinct(Review.pr_number))).where(
-            *scoped, Review.pr_number.in_(PILOT_FIXTURE_NUMBERS.values()), Review.attempt > 0,
-        ))
-        completed, failed, exhausted = db.execute(select(
-            func.count().filter(Review.status == "completed"),
-            func.count().filter(Review.status == "failed"),
-            func.count().filter(
-                (Review.attempt > 0) & Review.status.in_(("failed", "skipped")),
-            ),
-        ).where(*scoped)).one()
-        cleanup_pending, creation_unconfirmed = db.execute(select(
-            func.count(),
-            func.count().filter(Review.hosted_evidence.is_(None)),
-        ).select_from(ReviewOutbox).join(Review).where(
-            *scoped, ReviewOutbox.sandbox_name.is_not(None),
-        )).one()
-        rate_limited = db.scalar(select(func.count()).select_from(ReviewOutbox).join(Review).where(
-            *scoped, Review.dispatch_generation == ReviewOutbox.generation,
+    fixture = Review.pr_number.in_(PILOT_FIXTURE_NUMBERS.values())
+    active = Review.status.in_(("pending", "running"))
+    spent = Review.attempt > 0
+    reviews = select(
+        func.count().filter(active).label("active"),
+        func.min(Review.created_at).filter(active).label("oldest_active_at"),
+        func.count(func.distinct(Review.pr_number)).filter(fixture, spent).label("reserved"),
+        func.count().filter(Review.status == "completed").label("completed"),
+        func.count().filter(Review.status == "failed").label("failed"),
+        func.count().filter(spent, Review.status.in_(("failed", "skipped"))).label("terminal_spent"),
+    ).where(*scoped).subquery()
+
+    # Unadmitted fixtures and unique pending, unspent fixtures can still run.
+    unavailable = select(Review.pr_number).where(*scoped, fixture).group_by(Review.pr_number).having(
+        (func.count() != 1) | (func.count().filter(Review.status == "pending", Review.attempt == 0) != 1),
+    ).subquery()
+    tracked = ReviewOutbox.sandbox_name.is_not(None)
+    outbox = select(
+        func.count().filter(tracked).label("pending_guest_cleanup"),
+        func.count().filter(tracked, Review.hosted_evidence.is_(None)).label("creation_unconfirmed"),
+        func.count().filter(
+            Review.dispatch_generation == ReviewOutbox.generation,
             ReviewOutbox.publish_failure.in_(dispatch.RATE_LIMITED_PUBLICATION),
-        ))
-    return {
-        "active": active, "oldest_active_at": oldest, "queue_rate_limited": rate_limited,
-        "execution_budget": len(PILOT_FIXTURE_NUMBERS), "reserved": reserved,
-        "remaining": len(PILOT_FIXTURE_NUMBERS) - reserved,
-        "completed": completed, "failed": failed, "terminal_spent": exhausted,
-        "pending_guest_cleanup": cleanup_pending, "creation_unconfirmed": creation_unconfirmed,
-    }
+        ).label("queue_rate_limited"),
+    ).select_from(ReviewOutbox).join(Review).where(*scoped).subquery()
+
+    budget = len(PILOT_FIXTURE_NUMBERS)
+    # Separate aggregates avoid multiplying reviews by outbox generations.
+    statement = select(
+        *reviews.c, *outbox.c,
+        (budget - select(func.count()).select_from(unavailable).scalar_subquery()).label("executable_remaining"),
+    ).select_from(reviews.join(outbox, true()))
+    with sessions.begin() as db:
+        status = dict(db.execute(statement).mappings().one())
+    return {**status, "execution_budget": budget, "remaining": budget - status["reserved"]}
 
 
 @app.post("/pilot/reviews/{review_id}/cancel", dependencies=[Depends(require_operator)])

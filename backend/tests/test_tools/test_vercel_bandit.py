@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import asynccontextmanager
 import sys
 from types import SimpleNamespace
 from uuid import uuid4
@@ -12,7 +11,16 @@ from backend.tools.results import ScannerOutputError
 from backend.tools.sandbox_evidence import MAX_OUTPUT_BYTES
 
 
+async def fake_credentials():
+    return SimpleNamespace(project_id="prj_fixture")
+
+
+def fake_options():
+    return SimpleNamespace(credentials_factory=fake_credentials)
+
+
 class FakeSandbox:
+    project_id = None
     def __init__(self, behavior):
         self.fs = self
         self.behavior = behavior
@@ -38,18 +46,20 @@ class FakeSandbox:
         return SimpleNamespace(returncode=0)
 
 
-@pytest.mark.parametrize("behavior", ["clean", "unsafe", "overflow", "cancelled"])
+@pytest.mark.parametrize("behavior", ["clean", "unsafe", "overflow", "cancelled", "wrong_identity"])
 def test_sandbox_boundary_and_cleanup(monkeypatch, behavior):
     box = FakeSandbox(behavior)
     creation = {}
 
-    @asynccontextmanager
     async def create(**kwargs):
         creation.update(kwargs)
-        try:
-            yield box
-        finally:
-            box.destroyed = True
+        box.name = "different-fixture" if behavior == "wrong_identity" else kwargs["name"]
+        return box
+
+    async def destroy():
+        box.destroyed = True
+
+    box.destroy = destroy
 
     async def close():
         pass
@@ -57,13 +67,18 @@ def test_sandbox_boundary_and_cleanup(monkeypatch, behavior):
     sdk = SimpleNamespace(
         SandboxClient=SimpleNamespace(create=lambda **_: SimpleNamespace(create_sandbox=create, aclose=close)),
         NetworkPolicy=SimpleNamespace(deny_all=lambda: "deny-all"),
-        SandboxResources=SimpleNamespace, SnapshotSource=SimpleNamespace,
+        SandboxResources=SimpleNamespace, SnapshotSource=SimpleNamespace, SandboxServiceOptions=fake_options,
     )
     monkeypatch.setitem(sys.modules, "vercel", SimpleNamespace(sandbox=sdk))
     monkeypatch.setitem(sys.modules, "vercel.sandbox", sdk)
     monkeypatch.setenv("GROQ_API_KEY", "synthetic-controller-only")
     event_id = uuid4()
     operation = vercel_bandit.scan(fixture_snapshot("clean"), event_id=event_id, snapshot_id="snap_fixture")
+    if behavior == "wrong_identity":
+        with pytest.raises(ValueError, match="identity could not be verified"):
+            asyncio.run(operation)
+        assert not box.destroyed and not box.commands
+        return
     if behavior == "clean":
         assert asyncio.run(operation) == []
     else:
@@ -93,7 +108,7 @@ def test_destroy_guest_only_ignores_confirmed_absence(monkeypatch, status):
         raise LookupError()
 
     calls = []
-    sdk = SimpleNamespace(get_sandbox=lookup)
+    sdk = SimpleNamespace(get_sandbox=lookup, SandboxServiceOptions=fake_options)
     monkeypatch.setitem(sys.modules, "vercel", SimpleNamespace(sandbox=sdk))
     event = uuid4()
     with pytest.raises(ValueError, match="durable event"):
