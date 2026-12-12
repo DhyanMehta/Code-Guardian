@@ -1,6 +1,7 @@
 """Run with the pilot lock installed. Uses only the local embedded Queue."""
 
 import asyncio
+from contextlib import aclosing
 import json
 from pathlib import Path
 import tomllib
@@ -8,10 +9,91 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from vercel.queue.embedded import embedded_queue_service
-from vercel.sandbox import NetworkPolicy, SandboxResources, SnapshotSource
+import httpx
+from vercel.sandbox import (
+    NetworkPolicy, SandboxClient, SandboxCredentials, SandboxResources, SandboxServiceOptions, SnapshotSource,
+)
 
 from backend import pilot_app  # exercise imports against the pilot dependencies
 from backend.services import pilot_recovery_subscriber, pilot_subscriber
+from backend.tools.vercel_bandit import SandboxCreationAlreadySent, single_creation_http_client
+
+
+async def verify_creation_transport():
+    # Run real SDK retries with a fake HTTP transport and synthetic credentials.
+    async def credentials():
+        return SandboxCredentials("offline-only", "team_fixture", "prj_fixture")
+
+    for case in ("success", "disconnect", "timeout", "lost_response", 429, 500, 503, "cancellation"):
+        seen = []
+        created = False
+        reached_create = asyncio.Event()
+        sandbox = {"sandbox": {"name": "fixture-guard", "currentSessionId": "sbx_fixture", "status": "running"}}
+
+        async def reply(request):
+            nonlocal created
+            method, path = request.method, request.url.path
+            seen.append((method, path))
+            if (method, path) == ("POST", "/api/v3/sandboxes"):
+                reached_create.set()
+                if case == "disconnect":
+                    raise httpx.ConnectError("offline disconnect", request=request)
+                if case in ("success", "lost_response", "cancellation"):
+                    created = True
+                if case in ("timeout", "lost_response"):
+                    raise httpx.ReadTimeout("offline timeout", request=request)
+                if case == "cancellation":
+                    await asyncio.Event().wait()
+                if isinstance(case, int):
+                    return httpx.Response(case, json={"error": {"message": "offline"}})
+                return httpx.Response(200, json=sandbox)
+            if path == "/api/v2/sandboxes/fixture-guard" and method in {"GET", "DELETE"}:
+                if not created:
+                    return httpx.Response(404, json={"error": {"message": "absent"}})
+                if method == "DELETE":
+                    created = False
+                return httpx.Response(200, json=sandbox)
+            raise AssertionError(f"Unexpected offline SDK request: {method} {path}")
+
+        client = SandboxClient.create(
+            options=SandboxServiceOptions(credentials_factory=credentials),
+            httpx_client_factory=lambda: single_creation_http_client(httpx.MockTransport(reply)),
+        )
+
+        async def create():
+            return await client.create_sandbox(name="fixture-guard", source=SnapshotSource(snapshot_id="snap_fixture"))
+
+        async with aclosing(client):
+            if case == "success":
+                await create()
+            elif case == "cancellation":
+                task = asyncio.create_task(create())
+                await asyncio.wait_for(reached_create.wait(), timeout=5)
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                else:
+                    raise AssertionError("Create did not propagate cancellation.")
+            else:
+                try:
+                    await create()
+                except SandboxCreationAlreadySent:
+                    pass
+                else:
+                    raise AssertionError(f"SDK retry escaped the transport guard for {case}.")
+
+            if created:
+                handle = await client.get_sandbox(name="fixture-guard")
+                await handle.destroy()
+                assert not created
+                assert ("GET", "/api/v2/sandboxes/fixture-guard") in seen
+                assert ("DELETE", "/api/v2/sandboxes/fixture-guard") in seen
+
+        count = seen.count(("POST", "/api/v3/sandboxes"))
+        assert count == 1, (case, seen)
+        print(f"Sandbox {case}: {count} forwarded create request")
 
 
 async def verify():
@@ -85,4 +167,5 @@ async def verify():
 
 if __name__ == "__main__":
     asyncio.run(verify())
+    asyncio.run(verify_creation_transport())
     print("Pinned Sandbox types and embedded Queue subscriber passed.")

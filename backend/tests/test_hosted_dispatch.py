@@ -202,6 +202,9 @@ def test_protected_fixture_pipeline_persists_validated_evidence(pg, monkeypatch)
     assert len(scans) == 1
     assert client.get("/pilot/status", headers=headers).json() == {
         "active": 0, "oldest_active_at": None, "queue_rate_limited": 0,
+        "execution_budget": 2, "reserved": 1, "remaining": 1,
+        "completed": 1, "failed": 0, "terminal_spent": 0,
+        "pending_guest_cleanup": 0, "creation_unconfirmed": 0,
     }
     with sessions() as db:
         review = db.get(Review, answer.json()["review_id"])
@@ -337,3 +340,193 @@ def test_abandoned_guest_cleanup_is_bounded_and_retriable(pg):
     dispatch.mark_sandbox_destroyed(sessions, event_id, "fixture-guest")
     with sessions() as db:
         assert db.get(ReviewOutbox, event_id).sandbox_name is None
+
+
+def test_initial_pilot_interruption_cannot_spend_a_second_reservation(pg, monkeypatch):
+    import asyncio
+    from uuid import uuid4
+    from backend import pilot_app
+    from backend.services import hosted_pilot
+
+    _, sessions, _ = pg
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: sessions)
+    monkeypatch.setattr(pilot_app, "configured_snapshot", lambda: "snap_fixture")
+    clean = pilot_app.admit_fixture("clean", uuid4())
+    finding = pilot_app.admit_fixture("finding", uuid4())
+    calls = []
+
+    async def scanner(snapshot, *, event_id, snapshot_id):
+        calls.append(event_id)
+        if len(calls) == 1:
+            raise TimeoutError("synthetic interruption")
+        return []
+
+    def consume(event):
+        return asyncio.run(hosted_pilot.consume(sessions, event, snapshot_id="snap_fixture", scanner=scanner))
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        consume(clean["event_id"])
+    with sessions.begin() as db:
+        expired(db, Review, clean["review_id"], execution_lease_until=timedelta(seconds=1))
+    monkeypatch.setattr(hosted_pilot, "publish_event", lambda event: str(event))
+    def reconcile(_):
+        return asyncio.run(hosted_pilot.recover_pilot(sessions))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(reconcile, range(2)))
+    reconciled = sum(result["recovered"] for result in results)
+    assert reconciled == 1
+    assert reconcile(None)["recovered"] == 0
+    with sessions() as db:
+        replacement = db.scalar(select(ReviewOutbox.id).filter_by(review_id=clean["review_id"], generation=2))
+    if replacement:
+        consume(replacement)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(consume, [finding["event_id"], finding["event_id"]]))
+    consume(clean["event_id"])
+    assert calls == [clean["event_id"], finding["event_id"]]
+    with sessions() as db:
+        assert db.get(Review, clean["review_id"]).status == "failed"
+        assert list(db.scalars(select(Review.attempt).order_by(Review.id))) == [1, 1]
+
+
+def test_initial_pilot_concurrent_admission_allows_one_operation_per_fixture(pg, monkeypatch):
+    from uuid import uuid4
+    from fastapi import HTTPException
+    from backend import pilot_app
+
+    _, sessions, _ = pg
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: sessions)
+    monkeypatch.setattr(pilot_app, "configured_snapshot", lambda: "snap_fixture")
+    barrier = Barrier(4)
+
+    def admit_one(fixture):
+        key = uuid4()
+        barrier.wait(timeout=10)
+        try:
+            return fixture, key, pilot_app.admit_fixture(fixture, key)
+        except HTTPException as exc:
+            assert exc.status_code == 429
+            return fixture, key, None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(admit_one, ("clean", "clean", "finding", "finding")))
+    accepted = [(fixture, key, value) for fixture, key, value in results if value]
+    assert sorted(fixture for fixture, _, _ in accepted) == ["clean", "finding"]
+    for fixture, key, value in accepted:
+        assert pilot_app.admit_fixture(fixture, key) == value
+        with pytest.raises(HTTPException) as error:
+            pilot_app.admit_fixture("clean" if fixture == "finding" else "finding", key)
+        assert error.value.status_code == 409
+    with sessions() as db:
+        assert db.scalar(select(func.count()).select_from(Review)) == 2
+        assert db.scalar(select(func.count()).select_from(ReviewOutbox)) == 2
+
+
+def test_initial_pilot_cancel_keeps_reservation_and_retries_cleanup(pg, monkeypatch):
+    import asyncio
+    from uuid import uuid4
+    from fastapi import HTTPException
+    from backend import pilot_app
+    from backend.services import hosted_pilot
+    from backend.tools import vercel_bandit
+
+    _, sessions, _ = pg
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: sessions)
+    monkeypatch.setattr(pilot_app, "configured_snapshot", lambda: "snap_fixture")
+    monkeypatch.setattr(hosted_pilot, "publish_event", lambda event: str(event))
+    key = uuid4()
+    review = pilot_app.admit_fixture("clean", key)
+    event = review["event_id"]
+    job = dispatch.claim(sessions, event, repository=hosted_pilot.PILOT_REPOSITORY,
+                         single_attempt_fixtures=(1, 2))
+    name = vercel_bandit.guest_name(event)
+    assert dispatch.remember_sandbox(sessions, job, name)
+    assert pilot_app.cancel_fixture(review["review_id"]) == {"cancelled": True}
+    assert not dispatch.finish(sessions, job, evidence="late")
+    assert not dispatch.claim(sessions, event, repository=hosted_pilot.PILOT_REPOSITORY,
+                              single_attempt_fixtures=(1, 2))
+    assert pilot_app.admit_fixture("clean", key) == review
+    with pytest.raises(HTTPException) as error:
+        pilot_app.admit_fixture("clean", uuid4())
+    assert error.value.status_code == 429
+
+    async def lost_cleanup(event_id, guest):
+        assert (event_id, guest) == (event, name)
+        raise TimeoutError("synthetic cleanup timeout")
+
+    async def absent_guest(event_id, guest):
+        assert (event_id, guest) == (event, name)
+
+    monkeypatch.setattr(vercel_bandit, "destroy_guest", lost_cleanup)
+    with sessions.begin() as db:
+        expired(db, ReviewOutbox, event, sandbox_cleanup_after=timedelta(seconds=1))
+    assert asyncio.run(hosted_pilot.recover_pilot(sessions)) == {"recovered": 0, "published": 0, "cleaned": 0}
+    status = pilot_app.pilot_status()
+    assert (status["reserved"], status["remaining"], status["terminal_spent"]) == (1, 1, 1)
+    assert (status["creation_unconfirmed"], status["pending_guest_cleanup"]) == (1, 1)
+    with sessions.begin() as db:
+        assert db.get(ReviewOutbox, event).sandbox_name == name
+        expired(db, ReviewOutbox, event, sandbox_cleanup_after=timedelta(seconds=1))
+    monkeypatch.setattr(vercel_bandit, "destroy_guest", absent_guest)
+    assert asyncio.run(hosted_pilot.recover_pilot(sessions)) == {"recovered": 0, "published": 0, "cleaned": 1}
+    assert asyncio.run(hosted_pilot.recover_pilot(sessions)) == {"recovered": 0, "published": 0, "cleaned": 0}
+    status = pilot_app.pilot_status()
+    assert status["reserved"] == 1 and status["pending_guest_cleanup"] == 0
+
+
+def test_initial_pilot_admission_rolls_back_alongside_outbox(pg, monkeypatch):
+    from uuid import uuid4
+    from backend import pilot_app
+
+    _, sessions, _ = pg
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: sessions)
+    monkeypatch.setattr(pilot_app, "configured_snapshot", lambda: "snap_fixture")
+    enqueue = pilot_app.enqueue_hosted_review
+
+    def abort(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        raise RuntimeError("synthetic transaction interruption")
+
+    key = uuid4()
+    with monkeypatch.context() as patch:
+        patch.setattr(pilot_app, "enqueue_hosted_review", abort)
+        with pytest.raises(RuntimeError, match="transaction interruption"):
+            pilot_app.admit_fixture("clean", key)
+    with sessions() as db:
+        assert db.scalar(select(func.count()).select_from(Review)) == 0
+        assert db.scalar(select(func.count()).select_from(ReviewOutbox)) == 0
+    assert pilot_app.admit_fixture("clean", key)["review_id"]
+
+
+def test_initial_pilot_can_redrive_a_delivery_before_reservation(pg, monkeypatch):
+    import asyncio
+    from uuid import uuid4
+    from backend import pilot_app
+    from backend.services import hosted_pilot
+
+    _, sessions, _ = pg
+    monkeypatch.setattr(pilot_app, "pilot_sessions", lambda: sessions)
+    monkeypatch.setattr(pilot_app, "configured_snapshot", lambda: "snap_fixture")
+    published = []
+    monkeypatch.setattr(hosted_pilot, "publish_event", published.append)
+    admission = pilot_app.admit_fixture("clean", uuid4())
+    assert asyncio.run(hosted_pilot.recover_pilot(sessions))["published"] == 1
+    with sessions.begin() as db:
+        expired(db, ReviewOutbox, admission["event_id"], published_at=timedelta(minutes=11))
+    assert asyncio.run(hosted_pilot.recover_pilot(sessions))["published"] == 1
+    assert len(published) == 2 and published[0] != published[1]
+    assert pilot_app.pilot_status()["reserved"] == 0
+
+    scans = []
+
+    async def scanner(snapshot, *, event_id, snapshot_id):
+        scans.append(event_id)
+        return []
+
+    for event in [published[0], published[1], published[1]]:
+        asyncio.run(hosted_pilot.consume(sessions, event, snapshot_id="snap_fixture", scanner=scanner))
+    assert scans == [published[1]]
+    with sessions() as db:
+        review = db.get(Review, admission["review_id"])
+        assert (review.status, review.dispatch_generation, review.attempt) == ("completed", 2, 1)

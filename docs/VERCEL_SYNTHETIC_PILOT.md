@@ -5,6 +5,31 @@ account access, feature enablement, headroom and deployment authorization are
 confirmed and the release-history secret gate passes. Keep the ordinary
 `app.py` preview on its existing configuration.
 
+## Initial execution budget
+
+Use a fresh disposable database and one pinned Preview deployment. Admit one
+operation for each built-in fixture. Replay the original key to recover a lost
+admission response. A fresh key cannot reopen an admitted fixture. Each fixture
+has one nonrefundable execution reservation shared by all subscribers. A
+timeout, cancellation, or ambiguous create consumes any committed reservation.
+Reconciliation can republish unclaimed work and clean up guests. It terminates
+expired spent attempts without granting another scan.
+
+The pinned SDK transport forwards at most one create request per reservation.
+Verify the actual guest inventory and lifecycle on Vercel before reporting a
+physical guest count. Count one short-lived builder separately from the two scan
+reservations. Stop on uncertain creation, failed isolation or an unexplained
+guest. Retain redacted review, event, guest and usage evidence. Keep scheduled
+recovery disabled and obtain a separate environment and budget for failure
+drills that require additional executions. CG-HIST-01 and CG-HIST-02 remain
+unresolved. This runbook records no hosted qualification.
+
+Protected status includes `execution_budget`, `reserved`, `remaining`,
+`completed`, `failed`, `terminal_spent`, `pending_guest_cleanup` and
+`creation_unconfirmed`. The last field counts tracked guest operations without
+accepted evidence and includes in-flight work. Check provider inventory to
+determine which guests actually existed.
+
 ## Prepare the protected build
 
 In a clean staging copy of the committed tree, copy `deploy/pilot/app.py`,
@@ -272,7 +297,7 @@ Queue operations and Neon compute. Check the dashboard before further drills.
 Stop the run on the first unexpected guest, quota or authentication failure,
 missing isolation evidence, or risk of going over the free budget.
 
-For failure drills in the same authorized disposable environment, first
+For separately authorized failure drills in a fresh disposable environment with its own budget, first
 cancel a newly admitted fixture and then reconcile. An already active scan may
 run until its enforced time limit, but its result must be fenced out. Verify
 named guest disappearance after success, timeout and cancellation. Record any

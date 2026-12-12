@@ -2,9 +2,12 @@
 
 import asyncio
 import io
+from contextlib import aclosing
 from datetime import timedelta
 from pathlib import PurePosixPath
 from uuid import UUID
+
+import httpx
 
 from backend.tools.results import ScannerOutputError
 from backend.tools.sandbox_evidence import BanditSnapshot, MAX_OUTPUT_BYTES, validate_bandit_output
@@ -56,19 +59,49 @@ class _Output(io.BytesIO):
         return super().write(data) if self.retain else len(data)
 
 
+class SandboxCreationAlreadySent(RuntimeError):
+    """The reservation's creation request has already reached the transport."""
+
+
+class SingleSandboxCreationTransport(httpx.AsyncBaseTransport):
+    """Allow one create request in the SDK client owned by a reservation."""
+
+    def __init__(self, upstream: httpx.AsyncBaseTransport):
+        self.upstream = upstream
+        self.creation_sent = False
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/v3/sandboxes":
+            if self.creation_sent:
+                # A non-HTTP error stops the SDK's transient retry loop.
+                raise SandboxCreationAlreadySent("Sandbox creation was already attempted.")
+            self.creation_sent = True
+        return await self.upstream.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.upstream.aclose()
+
+
+def single_creation_http_client(transport=None) -> httpx.AsyncClient:
+    upstream = transport if transport is not None else httpx.AsyncHTTPTransport(retries=0, trust_env=False)
+    return httpx.AsyncClient(
+        transport=SingleSandboxCreationTransport(upstream), follow_redirects=False, trust_env=False,
+    )
+
+
 def guest_name(event_id: UUID) -> str:
     return f"codeguardian-bandit-{event_id.hex}"
 
 
 async def scan(snapshot: BanditSnapshot, *, event_id: UUID, snapshot_id: str):
     """Scan static fixture bytes with an operator-approved offline Bandit snapshot."""
-    from vercel import sandbox
-    from vercel.sandbox import NetworkPolicy, SandboxResources, SnapshotSource
+    from vercel.sandbox import NetworkPolicy, SandboxClient, SandboxResources, SnapshotSource
 
     budget = _Budget()
     stdout, stderr = _Output(budget, retain=True), _Output(budget, retain=False)
-    async with asyncio.timeout(90):
-        async with sandbox.create_sandbox(
+    client = SandboxClient.create(httpx_client_factory=single_creation_http_client)
+    async with aclosing(client), asyncio.timeout(90):
+        async with client.create_sandbox(
             name=guest_name(event_id), source=SnapshotSource(snapshot_id=snapshot_id),
             persistent=False, network_policy=NetworkPolicy.deny_all(), env={}, ports=[], mounts={},
             resources=SandboxResources(vcpus=2, memory=4096),

@@ -1,5 +1,11 @@
 # Production implementation status
 
+CG-M1 uses the packaged Alembic head `78bb627b97e4` without a schema change.
+The initial pilot uses a durable one-attempt reservation per built-in fixture
+and a single forwarded create request per reservation. Hosted guest counts,
+Queue delivery, cleanup, and costs still require provider evidence.
+CG-HIST-01 and CG-HIST-02 remain unresolved.
+
 ## Local application correctness follow-up
 
 - `CG-AUTH-01`: callback and refresh share bounded inventory validation. Invalid responses
@@ -46,7 +52,7 @@
   collection warnings. The Vite build and 277 frontend tests passed in the same
   shell with the staging `/api` environment. The separate Vitest configuration
   kept unit fixtures deterministic. Linux Python 3.12.3 passed the locked
-  HTTP and embedded Queue checks. Alembic head remains `45bd197e0f83`.
+  HTTP and embedded Queue checks. The packaged head at that historical checkpoint was `45bd197e0f83`.
 - **BLOCKED, protected and public deployment.** Track the open legacy incidents separately
   and authorize the disposable Vercel Hobby and Neon Free proof before cloud
   operations. The [two-fixture runbook](VERCEL_SYNTHETIC_PILOT.md) documents
@@ -58,7 +64,8 @@
 
 - **PASS locally.** Protected pilot admission requires a configured scanner
   snapshot identifier. The authenticated `/pilot/ready` route compares the
-  staging database schema against the packaged Alembic head, `45bd197e0f83`.
+  staging database schema against the head packaged by the deployed artifact.
+  That earlier local test used `45bd197e0f83`.
   Queue publication, claims, recovery, status, cancellation, and cleanup use
   the synthetic installation and repository pair. Regression tests exercise
   an unrelated review under the same installation.

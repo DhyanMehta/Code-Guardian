@@ -25,6 +25,7 @@ INSTALLATION_ID = 2_147_000_000
 REPO_ID = 2_147_000_001
 PILOT_REPOSITORY = (INSTALLATION_ID, REPO_ID)
 BASE_SHA = "0" * 40
+PILOT_FIXTURE_NUMBERS = {"clean": 1, "finding": 2}
 FIXTURES = {
     "clean": b"def fixture():\n    return 1\n",
     "finding": b"def fixture(value):\n    assert value\n",
@@ -89,13 +90,16 @@ def publish_event(event_id: UUID) -> str | None:
 
 
 async def consume(sessions: sessionmaker, event_id: UUID, *, snapshot_id: str, scanner=vercel_bandit.scan):
-    job = await asyncio.to_thread(dispatch.claim, sessions, event_id, repository=PILOT_REPOSITORY)
+    job = await asyncio.to_thread(
+        dispatch.claim, sessions, event_id, repository=PILOT_REPOSITORY,
+        single_attempt_fixtures=tuple(PILOT_FIXTURE_NUMBERS.values()),
+    )
     if job is None:
         return
-    snapshots = [fixture_snapshot(key) for key in FIXTURES]
-    snapshot = next((item for item in snapshots if item.head_sha == job.head_sha), None)
+    fixture = next((key for key, number in PILOT_FIXTURE_NUMBERS.items() if number == job.pr_number), None)
+    snapshot = fixture_snapshot(fixture) if fixture is not None else None
     if (
-        snapshot is None or job.installation_id != INSTALLATION_ID
+        snapshot is None or snapshot.head_sha != job.head_sha or job.installation_id != INSTALLATION_ID
         or job.repo_id != REPO_ID or job.base_sha != BASE_SHA
     ):
         await asyncio.to_thread(dispatch.finish, sessions, job, evidence=None)
@@ -115,7 +119,7 @@ async def consume(sessions: sessionmaker, event_id: UUID, *, snapshot_id: str, s
         await asyncio.to_thread(dispatch.finish, sessions, job, evidence=None)
         return
     except Exception:
-        # Preserve the lease and guest identity for bounded redrive on transient errors.
+        # Preserve the lease and guest identity for reconciliation and cleanup.
         raise RuntimeError("Synthetic scanner execution was interrupted.") from None
     else:
         await asyncio.to_thread(dispatch.mark_sandbox_destroyed, sessions, event_id, name)
@@ -142,6 +146,8 @@ async def cleanup(sessions: sessionmaker) -> int:
 
 
 async def recover_pilot(sessions: sessionmaker) -> dict[str, int]:
-    recovered = await asyncio.to_thread(dispatch.reconcile, sessions, repository=PILOT_REPOSITORY)
+    recovered = await asyncio.to_thread(
+        dispatch.reconcile, sessions, repository=PILOT_REPOSITORY, single_attempt=True,
+    )
     published = await asyncio.to_thread(dispatch.dispatch, sessions, publish_event, limit=2, repository=PILOT_REPOSITORY)
     return {"recovered": recovered, "published": published, "cleaned": await cleanup(sessions)}

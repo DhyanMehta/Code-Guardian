@@ -17,6 +17,7 @@ MAX_ATTEMPTS = 2
 PUBLISH_LEASE = timedelta(seconds=30)
 EXECUTION_LEASE = timedelta(seconds=120)
 DELIVERY_GRACE = timedelta(minutes=10)
+SINGLE_ATTEMPT_EXHAUSTED = "Initial pilot reservation spent; operator review required."
 _TERMINAL_PUBLISH = {"terminal", "exhausted", "rate_limited_exhausted"}
 RATE_LIMITED_PUBLICATION = ("rate_limited", "rate_limited_exhausted")
 
@@ -34,6 +35,7 @@ class ExecutionClaim:
     event_id: uuid.UUID
     review_id: int
     fence: int
+    pr_number: int
     installation_id: int
     repo_id: int
     head_sha: str
@@ -122,6 +124,7 @@ def _terminal(review: Review, now, status: str, summary: str) -> None:
 
 def claim(
     sessions: sessionmaker, event_id: uuid.UUID, *, repository: tuple[int, int] | None = None,
+    single_attempt_fixtures: tuple[int, ...] = (),
 ) -> ExecutionClaim | None:
     """Consume an event only once per generation. Recovery issues a new event."""
     try:
@@ -140,6 +143,17 @@ def claim(
             if review is None or review.status != "pending" or review.attempt >= MAX_ATTEMPTS:
                 return None
             now = _clock(db)
+            if single_attempt_fixtures:
+                # Installation lock serializes fixture admissions and claims.
+                # Count prior rows too, so preexisting duplicates fail closed.
+                fixture_rows = db.scalar(select(func.count()).select_from(Review).where(
+                    Review.executor == "hosted",
+                    Review.installation_id == review.installation_id, Review.repo_id == review.repo_id,
+                    Review.pr_number == review.pr_number,
+                ))
+                if review.pr_number not in single_attempt_fixtures or fixture_rows != 1 or review.attempt:
+                    _terminal(review, now, "failed", SINGLE_ATTEMPT_EXHAUSTED)
+                    return None
             if _superseded(db, review):
                 _terminal(review, now, "skipped", "Superseded by a newer revision.")
                 return None
@@ -148,7 +162,7 @@ def claim(
             review.execution_lease_until = now + EXECUTION_LEASE
             review.attempt += 1
             return ExecutionClaim(
-                event_id, review.id, review.attempt, review.installation_id,
+                event_id, review.id, review.attempt, review.pr_number, review.installation_id,
                 review.repo_id, review.commit_sha, review.base_sha,
             )
     except IntegrityError as exc:
@@ -234,7 +248,8 @@ def cancel(sessions: sessionmaker, review_id: int, *, repository: tuple[int, int
         return True
 
 
-def reconcile(sessions: sessionmaker, *, limit: int = 8, repository: tuple[int, int] | None = None) -> int:
+def reconcile(sessions: sessionmaker, *, limit: int = 8, repository: tuple[int, int] | None = None,
+              single_attempt: bool = False) -> int:
     """Redrive expired attempts and lost deliveries, or record terminal exhaustion."""
     with sessions.begin() as db:
         now = _clock(db)
@@ -252,7 +267,9 @@ def reconcile(sessions: sessionmaker, *, limit: int = 8, repository: tuple[int, 
         ).order_by(Review.id).limit(min(max(limit, 0), 16))
             .with_for_update(of=Review, skip_locked=True)).all()
         for review, event in rows:
-            if _superseded(db, review):
+            if single_attempt and review.attempt > 0:
+                _terminal(review, now, "failed", SINGLE_ATTEMPT_EXHAUSTED)
+            elif _superseded(db, review):
                 _terminal(review, now, "skipped", "Superseded by a newer revision.")
             elif (
                 event.publish_failure == "terminal" or review.attempt >= MAX_ATTEMPTS

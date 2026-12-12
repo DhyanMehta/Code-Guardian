@@ -51,8 +51,12 @@ def test_sandbox_boundary_and_cleanup(monkeypatch, behavior):
         finally:
             box.destroyed = True
 
+    async def close():
+        pass
+
     sdk = SimpleNamespace(
-        create_sandbox=create, NetworkPolicy=SimpleNamespace(deny_all=lambda: "deny-all"),
+        SandboxClient=SimpleNamespace(create=lambda **_: SimpleNamespace(create_sandbox=create, aclose=close)),
+        NetworkPolicy=SimpleNamespace(deny_all=lambda: "deny-all"),
         SandboxResources=SimpleNamespace, SnapshotSource=SimpleNamespace,
     )
     monkeypatch.setitem(sys.modules, "vercel", SimpleNamespace(sandbox=sdk))
@@ -77,3 +81,28 @@ def test_sandbox_boundary_and_cleanup(monkeypatch, behavior):
     else:
         assert [path for path, _, _ in box.writes] == ["/tmp/codeguardian-fixture/fixture.py"]
         assert box.commands[1][2]["env"] == {} and box.commands[1][2]["kill_after"] == 20
+
+
+@pytest.mark.parametrize("status", [404, 503])
+def test_destroy_guest_only_ignores_confirmed_absence(monkeypatch, status):
+    class LookupError(Exception):
+        status_code = status
+
+    async def lookup(*, name):
+        calls.append(name)
+        raise LookupError()
+
+    calls = []
+    sdk = SimpleNamespace(get_sandbox=lookup)
+    monkeypatch.setitem(sys.modules, "vercel", SimpleNamespace(sandbox=sdk))
+    event = uuid4()
+    with pytest.raises(ValueError, match="durable event"):
+        asyncio.run(vercel_bandit.destroy_guest(event, "wrong-name"))
+    assert calls == []
+    expected = vercel_bandit.guest_name(event)
+    if status == 404:
+        asyncio.run(vercel_bandit.destroy_guest(event, expected))
+    else:
+        with pytest.raises(LookupError):
+            asyncio.run(vercel_bandit.destroy_guest(event, expected))
+    assert calls == [expected]

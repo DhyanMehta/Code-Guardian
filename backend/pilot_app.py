@@ -24,6 +24,7 @@ from backend.services.hosted_pilot import (
     REPO_ID,
     configured_snapshot,
     fixture_snapshot,
+    PILOT_FIXTURE_NUMBERS,
     pilot_enabled,
     pilot_sessions,
     recover_pilot,
@@ -31,7 +32,6 @@ from backend.services.hosted_pilot import (
 from backend.services.review_outbox import enqueue_hosted_review
 
 _PILOT_ACCOUNT = "codeguardian-synthetic-fixture"
-_MAX_PILOT_REVIEWS = 8
 logger = logging.getLogger(__name__)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -82,14 +82,16 @@ def admit_fixture(fixture: Literal["clean", "finding"], idempotency_key: Annotat
         existing = db.scalar(select(Review.id).filter_by(
             installation_id=INSTALLATION_ID, repo_id=REPO_ID, request_key=key,
         ))
-        if existing is None and db.scalar(select(func.count()).select_from(Review).where(
-            Review.installation_id == INSTALLATION_ID, Review.executor == "hosted",
-        )) >= _MAX_PILOT_REVIEWS:
-            raise HTTPException(429, "Synthetic pilot review budget exhausted.")
+        fixture_number = PILOT_FIXTURE_NUMBERS[fixture]
+        if existing is None and db.scalar(select(Review.id).where(
+            Review.installation_id == INSTALLATION_ID, Review.repo_id == REPO_ID,
+            Review.executor == "hosted", Review.pr_number == fixture_number,
+        ).limit(1)) is not None:
+            raise HTTPException(429, "This fixture's initial pilot operation already exists.")
         try:
             review_id, event_id = enqueue_hosted_review(
                 db, installation_id=INSTALLATION_ID, repo_id=REPO_ID,
-                repo_full_name="codeguardian/synthetic-fixture", pr_number=1 if fixture == "clean" else 2,
+                repo_full_name="codeguardian/synthetic-fixture", pr_number=fixture_number,
                 head_sha=snapshot.head_sha, base_sha=BASE_SHA, request_key=key,
             )
         except ValueError:
@@ -113,11 +115,33 @@ def pilot_status():
         active, oldest = db.execute(select(func.count(), func.min(Review.created_at)).where(
             *scoped, Review.status.in_(("pending", "running")),
         )).one()
+        reserved = db.scalar(select(func.count(func.distinct(Review.pr_number))).where(
+            *scoped, Review.pr_number.in_(PILOT_FIXTURE_NUMBERS.values()), Review.attempt > 0,
+        ))
+        completed, failed, exhausted = db.execute(select(
+            func.count().filter(Review.status == "completed"),
+            func.count().filter(Review.status == "failed"),
+            func.count().filter(
+                (Review.attempt > 0) & Review.status.in_(("failed", "skipped")),
+            ),
+        ).where(*scoped)).one()
+        cleanup_pending, creation_unconfirmed = db.execute(select(
+            func.count(),
+            func.count().filter(Review.hosted_evidence.is_(None)),
+        ).select_from(ReviewOutbox).join(Review).where(
+            *scoped, ReviewOutbox.sandbox_name.is_not(None),
+        )).one()
         rate_limited = db.scalar(select(func.count()).select_from(ReviewOutbox).join(Review).where(
             *scoped, Review.dispatch_generation == ReviewOutbox.generation,
             ReviewOutbox.publish_failure.in_(dispatch.RATE_LIMITED_PUBLICATION),
         ))
-    return {"active": active, "oldest_active_at": oldest, "queue_rate_limited": rate_limited}
+    return {
+        "active": active, "oldest_active_at": oldest, "queue_rate_limited": rate_limited,
+        "execution_budget": len(PILOT_FIXTURE_NUMBERS), "reserved": reserved,
+        "remaining": len(PILOT_FIXTURE_NUMBERS) - reserved,
+        "completed": completed, "failed": failed, "terminal_spent": exhausted,
+        "pending_guest_cleanup": cleanup_pending, "creation_unconfirmed": creation_unconfirmed,
+    }
 
 
 @app.post("/pilot/reviews/{review_id}/cancel", dependencies=[Depends(require_operator)])

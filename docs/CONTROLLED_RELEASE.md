@@ -1,5 +1,9 @@
 # Controlled release candidate — November 6, 2026
 
+> Historical record for the November candidate. Use the [current Neon connection
+> profiles](NEON_DATABASE_SETUP.md) and the [protected pilot runbook](VERCEL_SYNTHETIC_PILOT.md)
+> for current procedures. The commands below apply only to the historical release.
+
 Scope: `codex/durable-review-pipeline`. This candidate preserves the existing frontend work and the verified durable pipeline. It adds no automatic merge, no permission expansion and no automatic historical-comment editing. Deployment and the historical correction require separate approval. Nothing in this procedure has been executed against the regular database.
 
 ## Release review and checks

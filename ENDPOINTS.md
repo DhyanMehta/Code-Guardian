@@ -1,5 +1,10 @@
 # CodeGuardian AI — API Contract (living document)
 
+The local full application runs `backend.main:app` with the local worker.
+The root `app.py` serves the restricted Vercel HTTP Preview.
+The synthetic pilot overlays `deploy/pilot/app.py` and its matching package
+configuration. It serves protected fixture operations only.
+
 Base URL (frontend's local default): `http://localhost:8080`
 
 Status legend: **[implemented]** = live as of the current session · **[planned]** = stubbed / future session.
